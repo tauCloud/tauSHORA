@@ -90,9 +90,22 @@ struct shora_fs::extent_tree
     // rebalance and insertion. Cache only their original verified images
     // in this edit, after any placement-time GC has completed.
     mutable std::optional<std::unordered_map<std::uint32_t, extent>> original{};
+    std::size_t original_limit = 2048;
 
     stripe_array::pair_scan* scan = nullptr;
     write_edge* edge = nullptr;
+
+    // Reuse within this edit can change the owner of a slot. Compare
+    // the entire mapping, including checksums, proof, height and links.
+    bool unchanged(const edit& tx, const extent& run) const
+    {
+        if (!original)
+        {
+            return false;
+        }
+        const auto old = original->find(run.slot);
+        return old != original->end() && old->second == run && !tx.modified.contains(run.slot);
+    }
 
     // Read the height without copying an entire resident node on every
     // AVL ascent. Callers consume the pointer before mutating the overlay.
@@ -172,7 +185,7 @@ struct shora_fs::extent_tree
             );
         }
         fs.tree_stats_.max_height = std::max<unsigned>(fs.tree_stats_.max_height, run.height);
-        if (original && original->size() < 2048)
+        if (original && original->size() < original_limit)
         {
             original->emplace(slot, run);
         }
@@ -778,16 +791,30 @@ struct shora_fs::extent_tree
         return join(left, pivot, tail);
     }
 
-    std::uint32_t erase(std::uint32_t slot, std::uint64_t offset)
+    std::uint32_t erase(std::uint32_t slot, std::uint64_t offset, const extent* replacement = nullptr)
     {
         auto run = get(slot);
         if (offset < run.offset)
         {
-            run.left = erase(run.left, offset);
+            run.left = erase(run.left, offset, replacement);
         }
         else if (offset > run.offset)
         {
-            run.right = erase(run.right, offset);
+            run.right = erase(run.right, offset, replacement);
+        }
+        else if (replacement)
+        {
+            // A subrange can take the same position. Use the links
+            // after any earlier rotations in this edit.
+            require(
+                replacement->slot == slot && replacement->offset >= offset && replacement->end() <= run.end(),
+                errc::corrupt,
+                "invalid tree replacement"
+            );
+            auto next = *replacement;
+            next.left = run.left;
+            next.right = run.right;
+            return save(next);
         }
         else
         {
@@ -1524,6 +1551,7 @@ std::uint32_t shora_fs::logged_tree(
     if (pages.size() > 1)
     {
         tree.original.emplace();
+        tree.original_limit = paged_index::max_deferred_changes;
         prior.original.emplace();
     }
     auto head = item.tree_root;
@@ -1587,6 +1615,7 @@ std::uint32_t shora_fs::logged_tree(
     }
     // Probe the old root independently of rotations in the edit. A
     // single run may intersect several islands and the clipping point.
+    std::vector<extent> replacements;
     std::uint64_t visited = 0;
     auto cut = [&](const extent& run, bool detached)
     {
@@ -1602,17 +1631,13 @@ std::uint32_t shora_fs::logged_tree(
         {
             --first;
         }
-        if (detached)
-        {
-            tree.dirty.erase(run.slot);
-        }
-        else
-        {
-            head = tree.erase(head, run.offset);
-        }
         auto pos = run.offset;
         const auto end = std::min(clip, run.end());
         auto source = tree.retire(run, tx, pos < end);
+        // Retire releases the old mapping last. Its first surviving
+        // piece can keep both the slot and the position in the tree.
+        // Insert new images and the remaining pieces on one side.
+        const extent* pivot = nullptr;
         auto keep = [&](std::uint64_t stop)
         {
             if (pos < stop)
@@ -1620,7 +1645,14 @@ std::uint32_t shora_fs::logged_tree(
                 extent part{pos, stop - pos, run.lba + (pos - run.offset) / array_.block_size(), run.generation};
                 part.proof_shift = run.proof_shift;
                 extent_tree::store(tx, part, tree.slice(run, source, part));
-                added.push_back(part);
+                if (!detached && !pivot && pages.size() > 1 && holes.empty())
+                {
+                    pivot = &replacements.emplace_back(part);
+                }
+                else
+                {
+                    added.push_back(part);
+                }
             }
         };
         for (auto it = first; it != cuts.end() && it->first < end; ++it)
@@ -1629,6 +1661,14 @@ std::uint32_t shora_fs::logged_tree(
             pos = it->second;
         }
         keep(end);
+        if (detached)
+        {
+            tree.dirty.erase(run.slot);
+        }
+        else
+        {
+            head = tree.erase(head, run.offset, pivot);
+        }
     };
     // A long punch or suffix may retire the entire file. Bound writes
     // by the two boundary paths even though freeing still visits every
@@ -1719,8 +1759,17 @@ std::uint32_t shora_fs::logged_tree(
     {
         head = tree.insert(head, run);
     }
+    added.insert(added.end(), replacements.begin(), replacements.end());
     for (const auto& [slot, run] : tree.dirty)
     {
+        // An AVL ascent visits ancestors even when neither their
+        // links nor their height changes. Exclude byte-identical
+        // records from both the key and radix visit limits.
+        if (tree.unchanged(tx, run))
+        {
+            tx.logged_paths.insert(slot);
+            continue;
+        }
         tx.put_tree(ino, run);
     }
     return head;
@@ -1851,7 +1900,7 @@ void shora_fs::check_logged_tree(
 
     auto check = [&](auto&& self, std::uint32_t slot, std::uint64_t first, std::uint64_t end, unsigned depth) -> subtree
     {
-        if (!tx.modified.erase(slot))
+        if (!tx.modified.erase(slot) && !tx.logged_paths.erase(slot))
         {
             return {tree.height(slot), counts_->get(slot)};
         }
@@ -2144,16 +2193,10 @@ void shora_fs::replace_tree(
     order.reserve(tree.dirty.size());
     for (const auto& run : tree.dirty | std::views::values)
     {
-        // A slot can be reused in the same edit. Compare the entire
-        // mapping, including checksums, proof, height and child links.
-        if (tree.original)
+        if (tree.unchanged(tx, run))
         {
-            const auto old = tree.original->find(run.slot);
-            if (old != tree.original->end() && old->second == run && !tx.modified.contains(run.slot))
-            {
-                ++tree_stats_.unchanged_nodes;
-                continue;
-            }
+            ++tree_stats_.unchanged_nodes;
+            continue;
         }
         order.push_back(&run);
     }

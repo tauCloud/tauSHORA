@@ -20,6 +20,7 @@ struct installation
     std::array<std::shared_ptr<v9_media>, 2> media;
     std::array<std::shared_ptr<v9_device>, 2> legs;
     write_log::binding binding;
+    std::uint64_t arena;
 
     explicit installation(raid_layout layout, std::uint32_t unit = 64_KiB)
         : rig({layout, 4}, 7, 128_MiB, {4096, 4096, 4096, 0, 0})
@@ -27,6 +28,7 @@ struct installation
         {
             auto array = rig.create(5, unit);
             array->create_volume("vol", 5);
+            arena = array->metadata_bytes();
             shora_fs fs(*array, "vol", shora_fs::mode::format, 12288, 3);
             fs.create("file");
             fs.sync();
@@ -46,6 +48,7 @@ struct installation
     installation(const installation& live, policy how, std::size_t seed = 0)
         : rig(live.rig.fork(how, seed))
         , binding(live.binding)
+        , arena(live.arena)
     {
         for (unsigned i = 0; i < 2; ++i)
         {
@@ -76,13 +79,13 @@ void scatter(logged_session& fs, unsigned count, unsigned pass)
     fs.sync();
 }
 
-void verify(const logged_session& fs, unsigned count, unsigned pass)
+void verify(const logged_session& fs, unsigned pages, unsigned pass, unsigned changed = UINT_MAX)
 {
-    check(fs.stat(2)->allocated == count * page, "bad allocation after installation");
-    for (unsigned pos = 0; pos < count; ++pos)
+    check(fs.stat(2)->allocated == pages * page, "bad allocation after installation");
+    for (unsigned pos = 0; pos < pages; ++pos)
     {
-        auto want = byte_buffer(page, static_cast<std::uint8_t>(1 + (pos + pass) % 251));
-        if (pos + 1 < count)
+        auto want = byte_buffer(page, static_cast<std::uint8_t>(1 + (pos + (pos < changed ? pass : 0)) % 251));
+        if (pos + 1 < pages)
         {
             want.resize(2 * page);
         }
@@ -97,6 +100,46 @@ void step(logged_session& fs, unsigned count)
     const auto result = fs.background_step(guard, fs.background_budget(), count != large);
     check(result.pages == count && result.edits == 1 && result.appends == 1 && !result.carried, "short large turn");
     check(fs.stats().applied == fs.stats().visible && !fs.stats().reserved_pages, "incomplete retirement");
+}
+
+// Insert in the gaps on opposite sides of a large tree. A new leaf
+// can change the allocation below an otherwise unchanged ancestor.
+void scattered_paths()
+{
+    constexpr unsigned count = 1024;
+    const installation disk(raid_layout::raid10);
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    scatter(fs, count, 0);
+    check(fs.background_step(guard, count, true).pages == count, "short sparse seed");
+    const byte_buffer patch(page, 72);
+    // Grow the sibling paths first so the next two inserts leave
+    // the common ancestors at their old heights.
+    for (const auto offset : {5 * page, 1541 * page})
+    {
+        fs.write(2, offset, patch);
+    }
+    check(fs.background_step(guard, count, true).pages == 2, "short sibling insertion");
+    for (const auto offset : {page, 1537 * page})
+    {
+        fs.write(2, offset, patch);
+    }
+    auto result = fs.background_step(guard, count, true);
+    check(result.pages == 2 && !result.refusals, "short insertion");
+    check(result.keys < 32, "unchanged ancestors charged to the edit");
+    check(fs.stat(2)->allocated == (count + 4) * page, "lost subtree growth");
+    fs.punch_hole(2, 0, 1024 * page);
+    check(fs.stat(2)->allocated == (count / 2 + 2) * page, "stale subtree allocation");
+    fs.drain();
+    fs.audit();
+    const installation cold(disk, policy::drop_all);
+    const logged_session replay(cold.members(), "vol", cold.logs(), mode::read_only);
+    check(
+        replay.read(2, page, page) == byte_buffer(page) && replay.read(2, 1537 * page, page) == patch,
+        "lost sparse edits"
+    );
 }
 
 // A preceding native reference changes what a sync can acknowledge.
@@ -434,6 +477,7 @@ void logged_install_tests()
     {
         return;
     }
+    scattered_paths();
     held_flush();
     renewed_flush();
     held_readback();
@@ -521,10 +565,20 @@ void logged_install_tests()
 
 namespace
 {
-void install_cuts(unsigned layout, bool slices)
+enum class shape
+{
+    singletons,
+    moved,
+    slices,
+    fragmented
+};
+
+void install_cuts(unsigned layout, shape tree)
 {
     constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
-    const unsigned count = slices ? 64 : 2048;
+    const bool slices = tree == shape::slices || tree == shape::fragmented;
+    const unsigned count = tree == shape::moved ? 928 : tree == shape::fragmented ? 2 : slices ? 64 : 2048;
+    const unsigned seed = tree == shape::moved ? 1024 : count;
     byte_buffer expected;
     if (slices)
     {
@@ -538,7 +592,7 @@ void install_cuts(unsigned layout, bool slices)
         }
         else
         {
-            verify(fs, count, 1);
+            verify(fs, seed, 1, count);
         }
     };
     const installation base(layouts.at(layout));
@@ -548,6 +602,19 @@ void install_cuts(unsigned layout, bool slices)
         {
             fs.write(2, 0, expected);
             fs.drain();
+            if (tree == shape::fragmented)
+            {
+                // Rewrite the first singleton and split its neighbour
+                // under a shared path. The right subtree stays intact.
+                for (unsigned i = 0; i < 16; ++i)
+                {
+                    const auto at = i * 4ULL * page;
+                    const byte_buffer patch(page, 90 + i);
+                    fs.write(2, at, patch);
+                    std::ranges::copy(patch, std::span(expected).subspan(at).begin());
+                }
+                fs.drain();
+            }
             for (unsigned i = 0; i < count; ++i)
             {
                 std::ranges::fill(std::span(expected).subspan(2ULL * i * page, page), static_cast<std::uint8_t>(2 + i));
@@ -555,8 +622,8 @@ void install_cuts(unsigned layout, bool slices)
         }
         else
         {
-            scatter(fs, count, 0);
-            step(fs, count);
+            scatter(fs, seed, 0);
+            step(fs, seed);
         }
         scatter(fs, count, 1);
     }
@@ -567,7 +634,23 @@ void install_cuts(unsigned layout, bool slices)
     {
         logged_session fs(control.members(), "vol", control.logs(), mode::writable);
         first = control.rig.metadata.scheduler->events;
+        std::uint64_t bytes = 0;
+        auto& member = *control.rig.metadata.simulated.front();
+        member.observe_write = [&](auto at, auto size)
+        {
+            if (at >= control.arena)
+            {
+                bytes += size;
+            }
+        };
         step(fs, count);
+        member.observe_write = {};
+        if (tree == shape::moved)
+        {
+            // Thirty changed leaves and three ancestors. One more
+            // resident leaf moves with its parent after reopen.
+            check(bytes == 34 * page, "missing leaf relocation");
+        }
     }
     const auto& trace = control.rig.metadata.scheduler->trace;
     for (const auto* leg : {"leg0:fua:", "leg1:fua:"})
@@ -623,8 +706,10 @@ void logged_install_cuts(unsigned layout)
 {
     if (!per_request_durability)
     {
-        install_cuts(layout, true);
-        install_cuts(layout, false);
+        install_cuts(layout, shape::slices);
+        install_cuts(layout, shape::fragmented);
+        install_cuts(layout, shape::moved);
+        install_cuts(layout, shape::singletons);
     }
 }
 } // namespace tau::shora::test

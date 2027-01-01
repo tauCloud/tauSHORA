@@ -1091,7 +1091,10 @@ void logged_session::state::verify_edit(
             }
         }
     }
-    valid(!tx.logged_prefix_crc && tx.modified.empty() && (next - destination) * array->block_size() == pack.size());
+    valid(
+        !tx.logged_prefix_crc && tx.modified.empty() && tx.logged_paths.empty()
+        && (next - destination) * array->block_size() == pack.size()
+    );
 }
 
 void logged_session::state::publish(
@@ -1239,6 +1242,8 @@ void logged_session::state::publish(
         }
         if (guard && !array->index_batch_fits(fs.index_, tx.changes))
         {
+            ++result.refusals;
+            result.refused_keys = std::max<std::uint64_t>(result.refused_keys, tx.changes.size());
             throw short_ticket{};
         }
     }
@@ -1291,6 +1296,7 @@ void logged_session::state::publish(
     {
         valid(array->index_batch_fits(fs.index_, tx.changes));
     }
+    result.keys += tx.changes.size();
     fs.log_pack_ = {bytes.empty() ? 0 : destination, bytes.size(), crc32c(bytes)};
     valid(tx.remaining + tx.released.size() <= tx.high);
     const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());

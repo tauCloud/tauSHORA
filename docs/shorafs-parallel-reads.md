@@ -85,11 +85,11 @@ shard cache and scan cursors. A warm point skips native read-ahead.
 Sequential reads still train the forward window.
 
 The default limits are 8,192 native checksum pages from assembly and
-65,536 file index pages from filesystem open. On four-member RAID10
+131,072 file index pages from filesystem open. On four-member RAID10
 with 64 KiB units, a 64-key leaf covers 8 MiB. A dense 32 GiB file needs
-4,096 leaves plus ancestors, about 15 MiB decoded. The [measured
-ceilings](shorafs-v9-index-cache.md#memory-and-lookup-cost) are about
-29 and 234 MiB respectively. Both grow on demand. Temporary readers
+4,096 leaves plus ancestors, about 15 MiB decoded. At the [measured
+cost per page](shorafs-v9-index-cache.md#memory-and-lookup-cost) the
+limits correspond to about 29 and 468 MiB. Both grow on demand. Temporary readers
 share immutable images and can cache additional misses independently.
 
 Full checksum coverage would cost about 476 MiB per TiB of dense data.

@@ -13,7 +13,7 @@ class shora_fs;
 struct logged_index_cache
 {
     std::size_t checksums = 8192;
-    std::size_t files = paged_index::max_array_cache_pages;
+    std::size_t files = paged_index::max_logged_cache_pages;
 };
 
 // RFC 0047 stage 2. Supply the whole offline array and ordered, exclusive

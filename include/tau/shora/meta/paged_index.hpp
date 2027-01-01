@@ -105,6 +105,9 @@ public:
     // Embedded arrays may opt in to a larger recovery working set without
     // changing the existing standalone index or block export defaults.
     static constexpr std::size_t max_array_cache_pages = 65536;
+    // A fenced filesystem can have more than 65,536 live radix pages
+    // after a million scattered overwrites. This is clean memory only.
+    static constexpr std::size_t max_logged_cache_pages = 131072;
     void set_cache_pages(std::size_t pages);
 
     // --- Deferred publication (RFC 0023 4.7.2) ---------------------------------------------------
@@ -267,7 +270,12 @@ private:
 
     std::size_t cache_ceiling() const
     {
-        return publisher_ ? max_array_cache_pages : max_cache_pages;
+        if (!publisher_)
+        {
+            return max_cache_pages;
+        }
+        // A newly formatted array has no descriptor before its first root.
+        return store_.sequence() && !store_.log_fence().empty() ? max_logged_cache_pages : max_array_cache_pages;
     }
 
     std::vector<std::uint64_t> bitmap_;
@@ -431,6 +439,7 @@ private:
     };
 
     bool fits_clean_overlay(std::span<const index_change> input) const;
+    void clear_ahead(stage_batch& batch) const;
     bool stage(
         stage_batch& batch,
         std::uint8_t level,

@@ -1920,6 +1920,51 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
     return fresh + replaced <= pages_ && fresh <= room && fresh + levels <= room + replaced;
 }
 
+// An occasional long-lived leaf can split a whole free run. Move it
+// with an already changing parent a few captures before the cursor
+// reaches it. Only copy verified, resident children. Their old slots
+// remain occupied until the same checkpoint retires the old parent.
+void paged_index::clear_ahead(stage_batch& batch) const
+{
+    const auto count = batch.nodes.size();
+    auto left = std::min<std::size_t>(count / 32, batch.limit - count);
+    if (!left || pages_ - used_ < 3 * count || used_ > pages_ / 3)
+    {
+        return;
+    }
+    auto visit = [&](std::uint32_t start, std::uint32_t end)
+    {
+        auto it = cache_index_.lower_bound({start, 0, 0});
+        for (; left && it != cache_index_.end() && it->first.slot < end; ++it)
+        {
+            const auto& node = *it->second->node;
+            if (node.level)
+            {
+                continue;
+            }
+            auto parent = batch.nodes.find({1, node.prefix >> 6});
+            if (parent == batch.nodes.end() || !parent->second.touched
+                || parent->second.entry.node.children[node.prefix & 63] != it->first)
+            {
+                continue;
+            }
+            auto [child, inserted] = batch.nodes.try_emplace(node_key{0, node.prefix});
+            if (inserted)
+            {
+                child->second = {{node, it->first, {}}, true, true};
+                ++batch.added;
+                --left;
+            }
+        }
+    };
+    const auto end = cursor_ + 1 + static_cast<std::uint32_t>(3 * count);
+    visit(cursor_ + 1, std::min(end, pages_));
+    if (end > pages_)
+    {
+        visit(0, end - pages_);
+    }
+}
+
 bool paged_index::apply_deferred(
     std::span<const index_change> input,
     std::optional<byte_buffer> context,
@@ -1962,6 +2007,10 @@ bool paged_index::apply_deferred(
     if (batch.cold)
     {
         return false;
+    }
+    if (prefer_runs_ && context && !replay && !pending_ && overlay_.empty())
+    {
+        clear_ahead(batch);
     }
     // Admission. The whole overlay (`filled` nodes with entries, `bases` with a durable page) is what
     // the next capture places if the capture in flight is abandoned; the fresh part (nodes changed

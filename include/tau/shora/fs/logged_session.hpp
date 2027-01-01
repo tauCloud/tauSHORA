@@ -133,6 +133,8 @@ public:
         bool remap = false;
         // Non-root overlay keys rewound and live inodes rebased by a step.
         std::uint64_t rewound = 0, rebased = 0;
+        // File index keys submitted and the largest refused trial.
+        std::uint64_t keys = 0, refused_keys = 0, refusals = 0;
     };
 
     // Commit pending requests. Service at most one remap quantum or

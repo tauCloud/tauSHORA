@@ -603,8 +603,8 @@ Both `mount` and `check` accept [`--index-cache-pages N`](shorafs-v9-index-cache
 The limit applies independently to the file index and native checksums.
 Ordinary opens default to 64 decoded pages each from the recovery walk.
 [Logged opens](shorafs-parallel-reads.md#write-log-mounts) default to
-65,536 file pages from filesystem open and 8,192 checksum pages from
-assembly. Values from 1 through 65,536 are accepted. This RAM
+131,072 file pages from filesystem open and 8,192 checksum pages from
+assembly. An explicit value from 1 through 65,536 sets both. This RAM
 budget is independent of file pages, stripe read-ahead and Optane.
 Format 3 can also hold [verified records during open](shorafs-open.md).
 That temporary allocation ends when the filesystem walk returns.

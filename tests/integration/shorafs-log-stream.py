@@ -92,7 +92,7 @@ def verify(point, name, size, rewrite=False):
         require(not src.read(1), "long stream")
 
 
-def prepare(bindir, root, size, logged, rewrite=False):
+def prepare(bindir, root, size, logged, rewrite=False, fragmented=False):
     cli, fs = bindir / "shora", bindir / "shorafs"
     members = [root / name for name in "abcd"]
     zones = max(8, (3*size + 511)//512 + 4)
@@ -104,18 +104,21 @@ def prepare(bindir, root, size, logged, rewrite=False):
         run(cli, "native-member-create", disk, 256, zones + 4, 4096 if rewrite else 512, 4096)
     run(cli, "native-array-create", "raid10", "test", zones, "--format", 9, "--stripe-unit-kib", 64, *members)
     run(cli, "native-volume-create", "files", zones, *members)
-    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 655360 if rewrite else 8192, *members)
+    arena = 393216 if fragmented else 655360 if rewrite else 8192
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", arena, *members)
     return members, bind_log(cli, members, 3, logged, size=4 << 30, legs=1)
 
 
-def backlog(bindir, root, size, requests):
+def backlog(bindir, root, size, requests, fragmented):
     fs = bindir / "shorafs"
     point = root / "mnt"
     point.mkdir()
     path = point / "rewrite"
-    members, logs = prepare(bindir, root, size, True, rewrite=True)
+    members, logs = prepare(bindir, root, size, True, rewrite=True, fragmented=fragmented)
     with mounted(fs, members, point, *logs, "--workers", "32", "--drain-log", shutdown_timeout=300):
         stream(point, path.name, size)
+        if fragmented:
+            (point / "sync").write_bytes(pattern(0, 4096))
 
     def stats():
         return json.loads(subprocess.check_output([fs, "cache", "stats", path]))
@@ -124,15 +127,39 @@ def backlog(bindir, root, size, requests):
         with ExitStack() as stack:
             fd = os.open(path, os.O_WRONLY | os.O_DIRECT)
             stack.callback(os.close, fd)
+            if fragmented:
+                side = os.open(point / "sync", os.O_WRONLY | os.O_DSYNC)
+                stack.callback(os.close, side)
+            waits = []
 
             def random_writes(worker):
-                rng = Random(47011 + worker)
                 with mmap.mmap(-1, 4096) as data:
                     data[:] = pattern(2*size + worker, 4096)
-                    for _ in range(requests):
-                        offset = rng.randrange(size * MIB // 4096) * 4096
+                    pages = size * MIB // 4096
+                    # Disjoint random samples across both phases. No
+                    # replacement can hide a page from the installer.
+                    if fragmented:
+                        phase, lane = divmod(worker, 32)
+                        rng = Random(47011 + lane)
+                        both = rng.sample(range(lane, pages, 32), 2*requests)
+                        positions = both[phase*requests:(phase+1)*requests]
+                    else:
+                        rng = Random(47011 + worker)
+                        positions = (rng.randrange(pages) for _ in range(requests))
+                    for i, pos in enumerate(positions):
+                        offset = pos * 4096
                         require(os.pwrite(fd, data, offset) == 4096, "short random write")
+                        if fragmented and worker % 32 == 0 and i % 256 == 0:
+                            value = pattern(len(waits) + 1, 4096)
+                            start_sync = monotonic_ns()
+                            require(os.pwrite(side, value, 0) == 4096, "short sync write")
+                            waits.append(monotonic_ns() - start_sync)
+                    if fragmented:
+                        require(os.pread(check_fd, 4096, offset) == data[:], "lost random write")
 
+            if fragmented:
+                check_fd = os.open(path, os.O_RDONLY)
+                stack.callback(os.close, check_fd)
             with ThreadPoolExecutor(max_workers=32) as pool:
                 for n, phase in enumerate(("fill", "sustained")):
                     before = stats()
@@ -141,16 +168,25 @@ def backlog(bindir, root, size, requests):
                     seconds = (monotonic_ns() - start) / 1e9
                     after = stats()
                     pages = after["log_pages"] - before["log_pages"]
+                    batches = after["log_batches"] - before["log_batches"]
                     dirty = after["log_dirty_bytes"]
                     occupied = 100*after["log_occupied_bytes"]/after["log_capacity_bytes"]
                     print(f"{phase} {32*requests/seconds:.1f} writes/s, {pages/seconds:.1f} placed pages/s,"
+                          f" {pages/max(1, batches):.1f} pages/batch,"
                           f" {dirty/MIB:.1f} MiB dirty, {occupied:.1f}% occupied", flush=True)
             require(dirty > 0 and pages > 0, "missing active backlog")
+            if fragmented:
+                print(f"O_DSYNC n={len(waits)} p50/p99/max ms {percentiles(waits)}", flush=True)
+                require(after["log_pages"] >= 1200000, "short fragmented run")
         longest = stream(point, path.name, size, rewrite=True)
         stop = monotonic_ns()
-    print(f"unmount {(monotonic_ns()-stop)/1e6:.1f} ms", flush=True)
+    unmount = monotonic_ns() - stop
+    print(f"unmount {unmount/1e6:.1f} ms", flush=True)
     with mounted(fs, members, point, *logs, "--read-only", shutdown_timeout=180):
         verify(point, path.name, size, rewrite=True)
+        if fragmented:
+            require((point / "sync").read_bytes() == pattern(len(waits), 4096), "lost sync write")
+    require(not fragmented or unmount < 1_000_000_000, "slow unmount")
     require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
 
 
@@ -178,12 +214,16 @@ if __name__ == "__main__":
     parser.add_argument("--mib", type=int, default=512)
     parser.add_argument("--rewrite", type=int, metavar="WRITES_PER_WORKER",
                         help="two rounds of 32 random writers, then overwrite the same file at QD16")
+    parser.add_argument("--fragmented", action="store_true",
+                        help="use 393216 metadata pages and distinct random offsets with concurrent O_DSYNC")
     args = parser.parse_args()
     require(64 <= args.mib <= 32768, "expected 64..32768 MiB")
+    require(not args.fragmented or (args.mib == 32768 and args.rewrite == 32768),
+            "--fragmented needs --mib 32768 --rewrite 32768")
     if args.rewrite is not None:
         require(args.rewrite > 0 and args.mib >= 4096, "expected a positive count and at least 4096 MiB")
         with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
-            backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite)
+            backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite, args.fragmented)
     else:
         for logged in (False, True):
             with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:

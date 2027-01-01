@@ -68,6 +68,13 @@ fund a minimum step before append. Larger batches split at frame
 boundaries or carry excess images under the same recovery rules.
 Recovery reconstructs these credits before accepting writes.
 
+The installer can keep a surviving extent in its old logical slot.
+Unchanged AVL ancestors still participate in reachability, height
+and allocation checks through the published root. A verified leaf
+moving with a changed parent uses a fresh physical slot. All copies
+are flushed and compared before certification. The old root and log
+floor protect the same prefix as for any other installation.
+
 Available bytes deduct the evacuation reserve and outstanding page
 charges, including hidden references, from ordinary free data space.
 Admission uses actual append space and can require collection first.

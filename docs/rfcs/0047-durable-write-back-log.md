@@ -508,7 +508,7 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   original slot pairs. Keep version 2 after detach. Sort slots for
   batched reads and translate each result and retry back to the
   authenticated directory position.
-* Keep verified file index pages in a bounded cache (65,536 nodes)
+* Keep verified file index pages in a bounded cache (131,072 nodes)
   across checkpoints. Share immutable images with the temporary reader.
   Group cold searches by tree depth. Fetch missing radix pages in slot
   order in windows of at most 1 MiB and twice the required pages, with
@@ -625,6 +625,21 @@ shorter cut. Halve the target down to the conservative 128-frame
 selection. Keep the original individual admission and restart bounds.
 With just the checksum and file indexes, allow the file edit the
 unused share of the 16,384 dirty pages after the checksum reservation.
+
+For scattered cuts, reuse the old slot and current AVL links for
+the first surviving piece. Insert the other pieces normally. Cache
+up to 65,536 original extents while editing one file. Skip unchanged
+pairs only when the complete original agrees with the decoded slot
+and the edit has no earlier change there. Keep skipped ancestors in
+the verification walk to propagate allocation changes.
+
+On an empty overlay, a file edit can also clear short gaps ahead of
+the physical allocation cursor. Look ahead three times the number
+of visited pages. Move at most one resident leaf per 32 visits, only
+with an already changing parent naming that exact page. Require at
+least that much lookahead space free, at most a third of the arena
+live and room within the dirty limit. Use normal CoW allocation,
+replica comparison and retirement. No journal key changes for a move.
 
 Fund a whole frame with at least one surviving image if any. Reserve
 single-image publication at the tail for mandatory copies. While those

@@ -29,8 +29,8 @@ Each workload starts with a private copy of the dense 32 GiB file.
 `first` and `stop` reopen 1,331 MiB of distinct 4 KiB overwrites.
 Start the requests or unmount at the first installation. A placed
 page [keeps the old checksum interval](rfcs/0051-shorafs-proof-slices.md)
-of its neighbours, so installation reads no old data. Assembly
-keeps up to 8,192 authenticated checksum pages and 65,536 file index
+of its neighbours, so installation reads no old data. These runs
+used up to 8,192 authenticated checksum pages and 65,536 file index
 pages. Writable open replays while validating the last log leg.
 All legs and anchors must pass before head repair. Mount took 116
 member commands and read 2,794,049,536 log bytes.
@@ -98,6 +98,106 @@ a 1,331 MiB backlog, concurrent 1 MiB direct writes with fsync every
 progress in every full second, kills the daemon and checks both synced
 prefixes and the entire backlog on reopen. Add `--mounted` for kernel
 writers. SIGKILL leaves the host page cache intact.
+
+## Fragmented overwrites
+
+Run `shora_fs_log_stalls trace 4096 1200128` for a dense 32 GiB
+Format 3 file with 393,216 metadata pages, a single 4 GiB log and
+512-byte log blocks. One producer keeps up to 32,768 overwrites
+queued, commits the log, then forces a turn with the mounted budget.
+MT19937 seed 12345 selects offsets without replacement. Zero payloads
+keep simulated zones sparse. The model counts every transfer. It
+excludes setup, CPU, the log, admission and foreground contention.
+
+Each CSV row covers one retirement. Times in ns split member I/O at
+the first data write, metadata write, comparison, certification and
+pack read. Host ms measure the step separately. Bytes and reads are
+for member zero, including lookup and verification. Attribute a mixed
+file leaf once by changed slot in inode, extent, proof order. Count
+unchanged copies separately. Native stripe checksums, zone maps,
+tails and root writes have their own columns.
+
+At `859df69` the first refusal came after 269,824 pages. The
+62,844 keys fit the 65,536-key cap. Their radix paths exceeded
+12,288 pages. The record cap fell from 2,560 to 2,304 and then
+2,048. At that floor a failed trial halved the current budget only.
+The last 600,064 pages took 586 turns of 1,024, with 578 refusals.
+Those turns wrote 4.27 extent leaves, 0.07 proof leaves, 0.97 inner
+pages and 0.005 native checksum pages per user page. Releases reuse
+logical slots. There is no second tree of released mappings.
+
+Keep a surviving piece in the old slot. Omit unchanged ancestors
+from the edit, still walking them during verification. Copy occasional
+resident leaves with their changing parents to clear free runs ahead
+of the allocation cursor. These moves cost 0.022 pages per overwrite.
+The [bounds](rfcs/0047-durable-write-back-log.md#edit-bounds) still
+apply. The largest file capture used 10,086 pages. All 478 selections
+fit, including 466 turns of 2,560.
+
+Index counts include file and checksum pages. Bytes include data
+and all metadata per retired 4 KiB page on member zero.
+
+| Range | Edit | Pages/s | Index pages/page | Bytes written | Bytes read |
+|---|---|---:|---:|---:|---:|
+| All 1,200,128 | `859df69` | 605 | 4.55 | 20,687 | 20,912 |
+| All 1,200,128 | Revised | 5,339 | 3.32 | 15,645 | 15,643 |
+| 393,216 to 786,432 | `859df69` | 2,409 | 5.03 | 22,666 | 22,662 |
+| 393,216 to 786,432 | Revised | 5,137 | 3.51 | 16,443 | 16,441 |
+| Last 151,552 | `859df69` | 127 | 5.48 | 24,513 | 25,876 |
+| Last 151,552 | Revised | 4,875 | 3.84 | 17,789 | 17,788 |
+
+The middle range fits both clean caches. Near 907,000 writes the
+old 65,536-page cache began missing paths. The file ended with
+80,649 leaves, within the new 131,072-page limit including ancestors.
+The longest revised turn took 723 ms of model time. These rates
+depend on placement and cache residency. They exclude daemon shutdown.
+
+The baseline recorded every turn before its final read classification
+check failed. A fragmented checkpoint can displace the pack from the
+model's last 64 writes. The CSV counts all commands regardless of
+classification. The revised driver checks the order of data reads
+directly on each member.
+
+The trace also unions file radix addresses across adjacent turns in
+the second half. This estimates sharing, excluding native indexes,
+without simulating a larger transaction. The old turns give 5.31,
+4.34, 3.47, 1.75 and 0.99 distinct pages per overwrite at 1,024,
+3,072, 8,192, 32,768 and 65,536 pages. The 2,560 target rounds to
+three old turns. Even 8,192 would average 28,457 file pages,
+over twice the dirty budget and about 111 MiB per replica before
+verification. Revised turns give 3.70, 2.99, 1.61 and 0.98 at mean
+group sizes of 2,571, 7,713, 33,400 and 65,422. The mounted pack
+holds 16 MiB and the native ticket at most 32 MiB. One checkpoint
+records one pack ending at the zone write pointer. Larger groups
+would need recovery coverage across
+packs, a larger overlay and a longer worker join.
+
+Keep the FIFO cut. Replay already sorts by inode and offset. Skipping
+an older live image pins the floor or needs a durable forward copy.
+An exact trial allows no copies. A conservative turn allows 16. The
+installer builds and checks the edit off the request mutex. Retirement
+still yields in slices of 128. Keep the full comparison before
+certification. The log contains writes, but no independent copy of
+the untouched siblings or the old proofs carried by a new leaf.
+
+Moving all metadata off the members would save about 15.2 GiB of
+writes per member here and nearly as much read-back. Counting only
+append, pack verification and one 14 ms flush per turn gives about
+35,000 pages/s before metadata service, log traffic or CPU. A single
+log device would lose the independent copies needed for recovery.
+
+The 3 GiB [rewrite model](#placement-behind-random-writes) improved
+from 61.0 to 63.2 MiB/s behind 196,608 writes and from 30.0 to
+32.8 behind 393,216. The longest writes fell from 1.08 to 1.02 s
+and from 1.82 to 1.58 s. Independent sync took 217 µs in all four
+runs. In four threaded `first` trials per build the median buffered
+4 MiB write and sync rose from 33 to 44 ms. The maximum fell from
+52 to 49 ms. Six `first` and `stop` shutdowns per build took at most
+85 and 93 ms respectively. These trials start at the first pack.
+
+Run `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 32768 --rewrite 32768 --fragmented`
+for 32 writers, concurrent O_DSYNC samples,
+a full rewrite at depth 16, shutdown timing and a read-only remount.
 
 ## Placement behind random writes
 

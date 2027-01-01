@@ -5,6 +5,7 @@
 
 #include <future>
 #include <latch>
+#include <set>
 
 namespace
 {
@@ -20,7 +21,7 @@ double elapsed(timer::time_point start)
     return std::chrono::duration<double, std::milli>(timer::now() - start).count();
 }
 
-v9_rig dense_file(std::uint64_t& arena)
+v9_rig dense_file(std::uint64_t& arena, bool trace)
 {
     v9_rig rig({raid_layout::raid10, 4});
     const byte_buffer chunk(1_MiB);
@@ -28,7 +29,7 @@ v9_rig dense_file(std::uint64_t& arena)
         auto array = rig.create();
         array->create_volume("files", 130);
         arena = array->metadata_bytes();
-        shora_fs fs(*array, "files", shora_fs::mode::format, 655360, 3);
+        shora_fs fs(*array, "files", shora_fs::mode::format, trace ? 393216 : 655360, 3);
         fs.create("random");
         for (std::uint64_t at = 0; at < size; at += chunk.size())
         {
@@ -40,11 +41,212 @@ v9_rig dense_file(std::uint64_t& arena)
     return rig;
 }
 
+// Decode one copy of the actual CoW output. A leaf can contain several
+// kinds of slot. Attribute it once, to the first changed kind in the
+// order inode, extent, proof. Save the logical page numbers to measure
+// sharing across adjacent commits, independently of physical allocation.
+struct turn_trace
+{
+    using path = std::pair<unsigned, std::uint64_t>;
+
+    struct window
+    {
+        unsigned target;
+        std::uint64_t pages = 0, count = 0, total = 0, distinct = 0;
+        std::set<path> seen{};
+
+        void add(std::uint64_t n, std::span<const path> changed)
+        {
+            if (pages && pages + n / 2 > target)
+            {
+                ++count;
+                total += pages;
+                distinct += seen.size();
+                pages = 0;
+                seen.clear();
+            }
+            pages += n;
+            seen.insert(changed.begin(), changed.end());
+        }
+    };
+
+    std::array<window, 5> groups{{{1024}, {2560}, {8192}, {32768}, {65536}}};
+    std::map<std::uint64_t, byte_buffer> leaves;
+    std::vector<path> paths;
+    std::vector<std::uint64_t> writes;
+    std::array<unsigned, 5> file{};
+    std::uint64_t data = 0, meta = 0, compare = 0, certify = 0, verify = 0;
+    const std::uint64_t arena;
+
+    void decode(std::span<const std::uint8_t> bytes)
+    {
+        auto body = unframe(bytes);
+        decoder d{body};
+        check(d.string() == "tauSHORA-index-page" && d.u32() == 2, "unexpected file index");
+        (void)d.string();
+        (void)d.string();
+        (void)d.u32();
+        (void)d.u64();
+        const auto level = d.u8();
+        const auto prefix = d.u64();
+        paths.emplace_back(level, prefix);
+        if (level)
+        {
+            ++file[3];
+            return;
+        }
+        (void)d.u64();
+        auto& prior = leaves[prefix];
+        const auto values = std::span(body).subspan(d.pos);
+        unsigned kind = 4;
+        for (std::size_t i = 0; i < values.size(); i += 64)
+        {
+            if (values[i]
+                && (prior.empty() || !std::ranges::equal(values.subspan(i, 64), std::span(prior).subspan(i, 64))))
+            {
+                kind = std::min(kind, values[i] == 6 ? 2U : values[i] == 5 ? 1U : 0U);
+            }
+        }
+        ++file[kind];
+        prior.assign(values.begin(), values.end());
+    }
+
+    turn_trace(v9_rig& rig, timing_model& clock, std::uint64_t start)
+        : arena(start)
+    {
+        for (const auto& [slot, bytes] : rig.metadata.media.front()->pages)
+        {
+            if (slot * page >= arena)
+            {
+                decode(*bytes);
+            }
+        }
+        auto& member = *rig.metadata.simulated.front();
+        member.observe_write = [&](auto at, auto bytes)
+        {
+            if (at < checkpoint_store::media_size && compare)
+            {
+                if (!certify)
+                {
+                    certify = clock.horizon();
+                }
+            }
+            else if (!meta)
+            {
+                meta = clock.horizon();
+            }
+            for (std::size_t i = 0; i < bytes; i += page)
+            {
+                writes.push_back(at + i);
+            }
+        };
+        member.observe_read = [&](auto, auto)
+        {
+            if (meta && !compare)
+            {
+                compare = clock.horizon();
+            }
+        };
+        rig.simulated.front()->data.before_write = [&]
+        {
+            if (!data)
+            {
+                data = clock.horizon();
+            }
+        };
+        // A fragmented checkpoint can evict the pack from the timing
+        // model's 64-write history before verification. Check the
+        // actual reads on all members against the publication order.
+        for (auto& disk : rig.simulated)
+        {
+            disk->data.before_read = [&](auto, auto)
+            {
+                check(certify, "data read before pack verification");
+                if (!verify)
+                {
+                    verify = clock.horizon();
+                }
+            };
+        }
+        std::cout
+            << "turn,through,records,pages,refusals,refused_keys,keys,inode,extent,proof,inner,moved,sum,map,tail,root,"
+               "meta_bytes,data_bytes,reads,read_bytes,lookup_ns,append_ns,write_ns,compare_ns,certify_ns,"
+               "verify_ns,model_ns,leaves,host_ms\n";
+    }
+
+    void report(v9_rig& rig, const member_io_counters& io, std::uint64_t start, std::uint64_t end)
+    {
+        unsigned sums = 0;
+        unsigned maps = 0;
+        unsigned tails = 0;
+        unsigned roots = 0;
+        // Two records per tail, one stripe plus the header page.
+        constexpr auto tail_bytes = 2048ULL * (128_KiB + page);
+        const auto map = arena - stripe_array::map_region_size(hc620_physical);
+        for (const auto at : writes)
+        {
+            if (at >= arena)
+            {
+                // The simulator copies shared pages on the next write.
+                // Share identical durable bytes only after the production
+                // path has flushed and verified every independent replica.
+                const auto& first = rig.metadata.media.front()->pages.at(at / page);
+                decode(*first);
+                for (std::size_t i = 1; i < rig.metadata.media.size(); ++i)
+                {
+                    auto& copy = rig.metadata.media[i]->pages.at(at / page);
+                    check(*copy == *first, "divergent installed leaf");
+                    copy = first;
+                }
+            }
+            else if (at >= map)
+            {
+                ++maps;
+            }
+            else if (at >= checkpoint_store::media_size + tail_bytes)
+            {
+                ++sums;
+            }
+            else if (at >= checkpoint_store::media_size)
+            {
+                ++tails;
+            }
+            else
+            {
+                ++roots;
+            }
+        }
+        check(writes.size() * page == io.metadata_write_bytes, "unclassified metadata");
+        for (auto count : file)
+        {
+            std::cout << ',' << count;
+        }
+        std::cout << ',' << sums << ',' << maps << ',' << tails << ',' << roots << ',' << io.metadata_write_bytes << ','
+                  << io.data_write_bytes << ',' << io.reads << ',' << io.read_bytes;
+        auto previous = start;
+        for (auto t : {data ? data : meta, meta, compare, certify, verify ? verify : end, end})
+        {
+            check(previous <= t && t <= end, "unexpected installation order");
+            std::cout << ',' << t - previous;
+            previous = t;
+        }
+        std::cout << ',' << end - start << ',' << leaves.size();
+    }
+
+    void reset()
+    {
+        paths.clear();
+        writes.clear();
+        file = {};
+        data = meta = compare = certify = verify = 0;
+    }
+};
+
 // Repeat exactly the same prefix at each budget. Charge all member I/O
 // from the first placement through retirement, excluding the initial fold.
-void model_turns(const v9_rig& image, unsigned budget, unsigned pages)
+void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint64_t arena)
 {
-    check(budget && budget <= 8192 && pages && pages <= 500000, "bad model size");
+    check(budget && budget <= 8192 && pages && pages <= (arena ? 1500000U : 500000U), "bad model size");
     v9_rig rig(image);
     zoned_file_set members{rig.metadata.devices, rig.devices};
     const auto leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
@@ -67,43 +269,89 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages)
     }
     std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Match the full log.
     std::vector<bool> used(size / page);
-    const byte_buffer block(page, 17);
-    while (fs.stats().visible < pages)
+    const byte_buffer block(page, arena ? 0 : 17);
+    auto refill = [&]
     {
-        const auto slot = rng() % used.size();
-        if (!used[slot])
+        const auto target = std::min<std::uint64_t>(pages, fs.stats().applied + (arena ? 32768 : pages));
+        while (fs.stats().visible < target)
         {
-            used[slot] = true;
-            fs.write(2, slot * page, block);
+            const auto slot = rng() % used.size();
+            if (!used[slot])
+            {
+                used[slot] = true;
+                fs.write(2, slot * page, block);
+            }
         }
+        fs.sync();
+    };
+    refill();
+    std::optional<turn_trace> trace;
+    if (arena)
+    {
+        check(fs.stats().log_block == 512, "unexpected log alignment");
+        trace.emplace(rig, *clock, arena);
     }
-    fs.sync();
     const auto before = clock->totals();
     const auto scans = fs.stats().selection_scans;
     const auto start = clock->sync();
     std::uint64_t turns = 0;
     std::uint64_t placed = 0;
     std::uint64_t longest = 0;
-    while (fs.stats().visible != fs.stats().applied)
+    while (placed < pages)
     {
+        if (trace)
+        {
+            refill();
+            rig.metadata.scheduler->trace.clear();
+            trace->reset();
+        }
+        const auto prior = clock->counters().front();
+        const auto old = fs.stats().applied;
         const auto at = clock->sync();
+        const auto host = timer::now();
         const auto step = fs.background_step(guard, std::min<std::size_t>(budget, fs.background_budget()), true);
+        const auto ms = elapsed(host);
         check(step.edits && !step.carried, "stalled random placement");
         turns += step.edits;
         placed += step.pages;
-        longest = std::max(longest, clock->sync() - at);
+        const auto end = clock->sync();
+        longest = std::max(longest, end - at);
+        if (trace)
+        {
+            std::cout << turns << ',' << placed << ',' << fs.stats().applied - old << ',' << step.pages << ','
+                      << step.refusals << ',' << step.refused_keys << ',' << step.keys;
+            trace->report(rig, clock->counters().front() - prior, at, end);
+            std::cout << ',' << ms << '\n' << std::flush;
+            if (old >= pages / 2)
+            {
+                for (auto& group : trace->groups)
+                {
+                    group.add(step.pages, trace->paths);
+                }
+            }
+        }
+    }
+    if (trace)
+    {
+        for (const auto& group : trace->groups)
+        {
+            std::cerr << "target=" << group.target << " commits=" << group.count << " pages=" << group.total
+                      << " file_pages=" << group.distinct << '\n';
+        }
     }
     const auto ns = clock->sync() - start;
     const auto io = clock->totals() - before;
-    check(placed == pages && !io.data_reads, "wrong random placement");
-    std::cout << "model budget=" << budget << " pages=" << placed << " turns=" << turns
-              << " selections=" << fs.stats().selection_scans - scans << " model_ms=" << ns / 1000000
-              << " max_ms=" << longest / 1000000
-              << " pages_per_second=" << static_cast<double>(placed) * 1e9 / static_cast<double>(ns)
-              << " member_meta_MiB=" << static_cast<double>(io.metadata_write_bytes) / (4 * 1_MiB)
-              << " member_read_MiB=" << static_cast<double>(io.read_bytes) / (4 * 1_MiB)
-              << " seeks=" << io.other_seeks + io.readback_seeks << " flush=" << io.flushes << '\n'
-              << std::flush;
+    check(placed == pages && (trace || !io.data_reads), "wrong random placement");
+    (trace ? std::cerr : std::cout) << "model budget=" << budget << " pages=" << placed << " turns=" << turns
+                                    << " selections=" << fs.stats().selection_scans - scans
+                                    << " model_ms=" << ns / 1000000 << " max_ms=" << longest / 1000000
+                                    << " pages_per_second="
+                                    << static_cast<double>(placed) * 1e9 / static_cast<double>(ns)
+                                    << " member_meta_MiB=" << static_cast<double>(io.metadata_write_bytes) / (4 * 1_MiB)
+                                    << " member_read_MiB=" << static_cast<double>(io.read_bytes) / (4 * 1_MiB)
+                                    << " seeks=" << io.other_seeks + io.readback_seeks << " flush=" << io.flushes
+                                    << '\n'
+                                    << std::flush;
 }
 
 void run(
@@ -115,9 +363,9 @@ void run(
     unsigned seed_value
 )
 {
-    if (mode == "model")
+    if (mode == "model" || mode == "trace")
     {
-        model_turns(image, capacity, requests);
+        model_turns(image, capacity, requests, mode == "trace" ? arena : 0);
         return;
     }
     const bool first = mode == "first" || mode == "stop";
@@ -344,7 +592,12 @@ try
 {
     check(argc >= 4 && argc % 3 == 1, "usage: shora_fs_log_stalls MODE LOG_MIB REQUESTS [...]");
     std::uint64_t arena = 0;
-    const auto image = dense_file(arena);
+    bool trace = false;
+    for (int i = 1; i < argc; i += 3)
+    {
+        trace |= std::string_view(argv[i]) == "trace";
+    }
+    const auto image = dense_file(arena, trace);
     bool passed = true;
     for (int i = 1; i < argc; i += 3)
     {

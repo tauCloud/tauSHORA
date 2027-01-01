@@ -756,6 +756,8 @@ private:
         std::optional<std::uint32_t> logged_prefix_crc;
         // Same-size, single-page replacements keep every tree link.
         std::set<std::uint64_t> logged_rewrites;
+        // Unchanged ancestors still lead to edits and new subtree totals.
+        std::set<std::uint32_t> logged_paths;
         std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;
         std::map<std::size_t, std::uint64_t> retired_sectors;
