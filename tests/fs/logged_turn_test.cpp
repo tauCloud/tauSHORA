@@ -282,6 +282,37 @@ void split_stream()
     replay.audit();
 }
 
+// Early body transfer waits while the group holds a direct write that
+// no member barrier covers yet. Without one it starts before the commit.
+void early_body()
+{
+    for (const bool dirty : {false, true})
+    {
+        const volume disk(4_GiB);
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        start(fs, mutex);
+        const std::unique_lock guard(mutex);
+        fs.drain();
+        if (dirty)
+        {
+            fs.append(stream, byte_buffer(1_MiB, 61));
+        }
+        std::atomic<std::size_t> bytes = 0;
+        disk.leg->observe_write = [&](auto, std::size_t count) { bytes += count; };
+        const byte_buffer data(page, 62);
+        for (unsigned i = 0; i < 96; ++i)
+        {
+            const write_log::prepared_page image(data, other, i * page);
+            fs.write(other, image.offset, *image.bytes, false, &image);
+        }
+        check(dirty ? !bytes : bytes >= 128_KiB, "wrong order of body and direct data");
+        fs.sync();
+        disk.leg->observe_write = {};
+        check(bytes >= 96 * page && fs.read(other, 95 * page, page) == data, "incomplete body");
+    }
+}
+
 std::uint64_t place(std::size_t i)
 {
     return i * 7919 % backlog * 2 * page;
@@ -778,6 +809,7 @@ void logged_turn_tests()
     namespace_stream();
     mixed_stream();
     split_stream();
+    early_body();
     mixed_turn();
     hot_backlog();
     hot_expiry();
