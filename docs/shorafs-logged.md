@@ -303,13 +303,13 @@ An ordinary drain leaves it in place. A worker fold writes at most
 
 Run `shora_fs_log_mixes all` with benchmarks enabled. Compare the
 same input at `ecd6fd1`, the first delta implementation (groups only)
-and the current writer. Start each mix on a dense 32 GiB file with
-a second empty file, a 393,216-page arena and a 4 GiB log. Use
+and the writer before mixed groups. Start each mix on a dense 32 GiB
+file with a second empty file, a 393,216-page arena and a 4 GiB log. Use
 131,072 written pages including side writes, distinct random starts,
 seed 12345 and a 32,768-page refill. Force placement and finish with
 a drain. The last row creates 100,000 files with one page each.
 
-| Workload | Grouped pages/s | Groups only | Current | Grouped metadata | Groups only | Current |
+| Workload | Grouped pages/s | Groups only | Before mixed groups | Grouped metadata | Groups only | Before mixed groups |
 |---|---:|---:|---:|---:|---:|---:|
 | 4 KiB | 24,883 | 27,675 | 31,045 | 0.452 | 0.297 | 0.203 |
 | + 16 KiB create per 1,000 | 1,981 | 1,981 | 2,374 | 2.953 | 2.953 | 0.344 |
@@ -322,9 +322,26 @@ a drain. The last row creates 100,000 files with one page each.
 Count written user pages/s and metadata pages written per user
 page per member. Include foreground HDD reads and verification.
 The read mix checks one new relatime record after every write.
-Its 2,775 turns fell to eight. Creates still interrupt group selection
-and take 261 turns. The model excludes CPU, log service, contention
+Its 2,775 turns fell to eight. Creates interrupted group selection
+and took 261 turns. The model excludes CPU, log service, contention
 and GC. These short runs can finish before any capacity fold.
+
+With mixed groups, rerun `shora_fs_log_mixes all 32768` against
+`d5d9cd5`. The create mix went from 65 to two turns, 2,356 to
+31,059 pages/s and 0.419 to 0.189 metadata pages per user page.
+The append mix went from 14 to two turns, 8,907 to 31,102 pages/s
+and 0.333 to 0.188. Plain 4, 8 and 16 KiB stayed at 31,049, 33,062
+and 34,655 pages/s.
+
+For `shora_fs_log_mixes files`, both the create count and the distinct
+content inode list stopped at 128. Allowing 8,192 new links and charging
+only pre-existing files against the latter bound gave 26 turns instead
+of 782. Grouping create/write pairs within the ordinary frame cap cut
+the final 1,696 pages from 14 turns to four. The result was 16 turns
+in all, the largest carrying 8,192 pages. Throughput went from 774 to
+22,133 pages/s and metadata from 0.220 to 0.104 pages per user page
+per member. The namespace switch under the guard can now insert up
+to 8,192 names. Retirement still yields every 128 records.
 
 At `shora_fs_log_stalls trace 16384 1500000`, the writer folded
 once, after 1,425,408 pages. The 23 slices took 3.67 modeled
@@ -1076,7 +1093,8 @@ rename over a dirty file.
 
 The worker and `needs_service` use the same dirty counts, stripe fill,
 earliest expiry and pressure thresholds. Ring use includes uncommitted
-frames. A batch of 64 cold pages can run early. A short first stripe
+frames. At 64 cold pages the [scheduler](shorafs-random-writes.md#admission)
+can wait for a wider pack or a lull in HDD traffic. A short first stripe
 followed by more hot pages than the copy budget can still block it.
 The worker remembers that cut until expiry or a change and coalesces
 new frames for up to 10 ms after a rejection. Pressure, refusals,

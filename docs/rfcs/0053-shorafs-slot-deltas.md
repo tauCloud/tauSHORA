@@ -89,7 +89,11 @@ Reserve a complete dense replacement outside the current tree.
 Limit logical slots to 8,388,608 and the suffix to 12,582,912 pairs.
 Allow 196,608 physical pairs for a group or 34,816 for an ordinary
 ticket including directory pairs. Fold when the next reservation
-does not fit or at detach. Use flat CoW when the arena cannot
+does not fit or at detach. With an empty log the worker can
+also start at two thirds of the suffix allowance or with less than
+two group reservations left. Wait 250 ms between idle checks and
+defer to reads. Once started, finish before the next file edit.
+Use flat CoW when the arena cannot
 fund a new suffix. Writable restart needs no conversion.
 
 Build leaves in slot order, then parents. Keep H, R and the pack

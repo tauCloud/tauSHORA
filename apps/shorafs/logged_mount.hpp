@@ -3,6 +3,7 @@
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/logged_session.hpp>
 #include "log_group.hpp"
+#include "log_policy.hpp"
 
 #include <condition_variable>
 #include <map>
@@ -254,7 +255,8 @@ class log_maintenance
     void reschedule();
     std::uint64_t turns_ = 0, started_ = 0;
     unsigned waiting_ = 0, resuming_ = 0;
-    std::uint64_t next_write_ = 0, frame_ns_ = 4'000'000;
+    retirement_clock pacing_;
+    bool recovering_ = false;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
 
     struct refusal_timer

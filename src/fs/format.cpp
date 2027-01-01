@@ -914,6 +914,10 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
             records.emplace_hint(records.end(), run.offset, run);
         }
     }
+    if (!claims.pending.empty())
+    {
+        claims.verify(*this);
+    }
     if (catalogue_)
     {
         // History resolves unchanged names against the checked live indexes.

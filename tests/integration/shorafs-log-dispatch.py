@@ -75,9 +75,9 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirt
                     initialize(send)
                 yield send
 
-        def detach(*, timeout=90):
-            call(cli, "fs", "log-detach", "files", *(["--single"] if legs == 1 else []),
-                 *logs[1::2], *members, timeout=timeout)
+        def detach(*, timeout=90, profile=False):
+            call(cli, "fs", "log-detach", "files", *(["--profile"] if profile else []),
+                 *(["--single"] if legs == 1 else []), *logs[1::2], *members, timeout=timeout)
             logs.clear()
             call(binary / "shorafs", "check", "files", *members, timeout=timeout)
 
@@ -661,6 +661,11 @@ def segment(log_block):
                 expected.extend(data)
                 if i == 63:
                     require(parent.recv(1) == b"B", "worker missed the cold target")
+                if i == 270:
+                    # Past half full, still more than two turns of room
+                    # even with the first turn frozen at its barrier.
+                    profile = log_stats(send, file, profile=True)
+                    require(profile[4:8] == (0, 0, 0, 0), ("early pacing", profile))
             before = log_stats(send, file)
             require(before[4] - before[3] == PAGE and not any(before[5:]), before)
             start = time.monotonic()

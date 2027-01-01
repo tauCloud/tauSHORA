@@ -85,6 +85,12 @@ interruption. Both modes stay bound. Detach requires agreement across
 legs and a complete HDD base. There is no force option.
 Detach leaves the files intact. Use fresh files for a new binding.
 
+Use `shora fs log-detach data --profile log-a log-b a b c d` to
+print elapsed seconds to stderr after each stage. For one leg put
+`--profile` before `--single`. Repeated replica and stripe checks
+follow the fold and the first ordinary publication. A clean log
+still requires the [whole audit](durability.md#bound-log-verification).
+
 If detach reports damaged native media, stop all users and supply the
 same log files in binding order and every array member.
 

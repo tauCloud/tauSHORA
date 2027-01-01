@@ -1011,6 +1011,40 @@ std::uint64_t shora_fs::tree_bytes(const inode& item, std::uint64_t end, const s
     return bytes;
 }
 
+// Claims already checked each generation, zone and write pointer.
+// Join neighbouring and overlapping proof intervals, retaining every
+// checksum boundary, including bytes outside a clipped mapping.
+void shora_fs::tree_claims::verify(const shora_fs& fs)
+{
+    const auto sector = fs.array_.block_size();
+    std::ranges::sort(pending, {}, &interval::lba);
+    for (std::size_t i = 0; i < pending.size();)
+    {
+        const auto first = i;
+        const auto start = pending[i].lba;
+        auto end = start + pending[i++].bytes / sector;
+        while (i < pending.size() && pending[i].lba / fs.zone_length_ == start / fs.zone_length_)
+        {
+            const auto& next = pending[i];
+            const auto stop = std::max(end, next.lba + next.bytes / sector);
+            if (next.lba > end || stop - start > run_bytes / sector)
+            {
+                break;
+            }
+            end = stop;
+            ++i;
+        }
+        const auto bytes = fs.read_tree_blocks(start, (end - start) * sector);
+        for (auto j = first; j < i; ++j)
+        {
+            const auto& part = pending[j];
+            const auto data = std::span(bytes).subspan((part.lba - start) * sector, part.bytes);
+            require(extend_crc32c(part.before, data) == part.after, errc::corrupt, "bad tree extent checksum");
+        }
+    }
+    pending.clear();
+}
+
 void shora_fs::load_tree(
     inode& item,
     std::uint32_t slot,
@@ -1082,7 +1116,23 @@ void shora_fs::load_tree(
         else if (check_data || extent_tree::has_proofs(run))
         {
             auto cuts = tree.proofs(run, mark);
-            if (check_data)
+            if (check_data && !bounded_ && version_ == 3)
+            {
+                auto lba = run.proof_lba(sectors_);
+                for (std::size_t i = 1; i < cuts.size(); ++i)
+                {
+                    const auto size = run.proof == none
+                                          ? run.proof_bytes()
+                                          : extent_tree::boundary(run, i) - extent_tree::boundary(run, i - 1);
+                    claims.pending.push_back({lba, static_cast<std::uint32_t>(size), cuts[i - 1], cuts[i]});
+                    lba += size / array_.block_size();
+                    if (claims.pending.size() == 262144)
+                    {
+                        claims.verify(*this);
+                    }
+                }
+            }
+            else if (check_data)
             {
                 tree.checked(run, cuts, 0, cuts.size() - 1);
             }

@@ -435,7 +435,7 @@ the current next inode. Retain the lowest base EOF after shrink.
 The same interpreter prepares visibility and reconstructs credits on
 restart. For S segments of B bytes and alignment A, one CARRY costs
 4096 + A bytes. Limit frames plus reserved copies to
-(S−1) × floor((B−4096)/(4096+A)), clamped to [16,384, 1,048,576].
+(S−1) × floor((B−4096)/(4096+A)), clamped to [16,384, 16,777,216].
 This discounts one partial floor. A 4 GiB leg has 927,690 credits at
 512 bytes or 521,730 at 4096. Separately check the exact padded frame
 end and count copies that fit in the remaining tail and whole segments.
@@ -677,8 +677,10 @@ finish a stripe. A smaller call budget limits placement. A 30 s cold
 deadline, pressure or an uncertain clock can start a short batch. With
 no dirty pages a metadata prefix can run immediately.
 Use the maximum occupancy of the ring, HDD pages, slots, frames and
-copy reserve. On rings of at least 8 MiB start cleaning at 50% and
-stop at 35%. Smaller rings keep 70% and 50%. At 95% include hot pages.
+copy reserve. Start and stop cleaning at 90% and 80% on rings
+of at least 256 MiB, 50% and 35% from 8 MiB and 70% and 50% below
+that. At 95% include hot pages. When a deadline expires, include
+hot pages due in the next second in the same selection.
 
 [Dirty selection](../shorafs-dirty-set.md) considers current versions in
 the oldest prefix. Prefer cold, then oldest. Leave trailing deferred
@@ -778,17 +780,20 @@ Scheduling and device stalls can delay completion. Only an explicit
 sync guarantees durability to the caller.
 
 Use a minimum budget of 64 pages. Grow with the backlog and native
-ticket, up to 16 MiB of inline data. Limit scattered edits to 1,024
-records or up to 2,560 behind a full pack of dirty pages without an
-inline append burst. Reduce the limit in steps of 256 when a full
-scattered prefix exceeds the index budget. Start with at most 1,024
-pages after mount or with at most 64 free frames. Use 64 pages when
-writers wait on an exhausted frame budget. Wake at 64 cold pages, the cleaning threshold
-or 128 frames with a namespace head. Admit writers in FIFO order.
-With inline pages reserved, start spacing admissions at 50% pressure
-on a shared clock. Scale with the cube of the excess, reaching the
-estimated time per retired frame at 85%. Cap spacing at 10 ms.
-Release the mutex while waiting. Hard admission still applies.
+ticket, up to 16 MiB of inline data or a 64 MiB [group](0052-shorafs-grouped-installation.md).
+Limit ordinary scattered edits to 1,024 records or up to 2,560
+behind a full pack of dirty pages without an inline append burst.
+Start with at most 1,024 pages on recovery or with little room.
+Use 64 pages when writers wait on an exhausted frame budget.
+Wake at 64 cold pages, the cleaning threshold or 128 frames with
+a namespace head. A create prefix with enough inline data for the
+cold trigger can coalesce on a group-capable worker. Empty files
+retain the namespace trigger. The [worker policy](../shorafs-random-writes.md#hdd-load)
+limits seek deferral to half the observed overwrite credits.
+Admit writers in FIFO order. With inline pages reserved, space the
+last credits over the predicted remaining turn on a shared clock.
+Cap spacing at 10 ms. Release the mutex while waiting. Hard admission
+still applies.
 Force placement when outstanding charges leave fewer than 17 pages
 or 425 slots. One worker calls `background_step`. A prefix of page
 images and aligned references for linked files can try the exact index
@@ -796,8 +801,9 @@ edit, with up to 2,048 frames if it has only references. Limit replay
 of direct overwrites to 128 MiB per turn, including hidden versions.
 Each can cut many old mappings in a fragmented file. Fall back to
 conservative bounds on a short ticket. A trial has no room for forward
-copies. Place hot pages with it if they are at most a quarter of the
-others, or fall back. Pinned pages always stay in the log.
+copies. During cleaning or with references, place hot pages with
+it if they are at most a quarter of the others. Otherwise use a
+funded shorter cut. Pinned pages always stay in the log.
 
 A direct append can find the native barrier running or the space
 behind the pack used up. Queue refused appends by arrival. Only the
@@ -1369,7 +1375,7 @@ operations (`src/fs/staging.cpp:946-959`,
   On clock uncertainty after reboot make unpinned pages eligible.
   Eligibility schedules work, it gives no wall-clock completion bound.
 * Use the higher of ring occupancy and reserved capacity utilization.
-  At 70% start pressure cleaning to 50%, cold and oldest first. At 95%
+  Use the ring-size watermarks above, cold and oldest first. At 95%
   stop retaining unpinned hot pages. Hard reservation checks override
   timers. Sweep the oldest prefix so cold pages behind a hot one make
   progress. Coalesce only at write-back. Each acknowledged version

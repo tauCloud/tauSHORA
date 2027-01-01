@@ -54,6 +54,40 @@ void versions()
     check(repeated.find(a, 70000)->rewrites == 4999, "decay after one half-life");
 }
 
+void hot_deadlines()
+{
+    dirty_set::policy options;
+    options.hot_batch_ms = 1000;
+    dirty_set set(128, options);
+    std::mt19937 random(4753); // NOLINT(bugprone-random-generator-seed) Repeat the same hot cohort.
+    std::uint64_t lsn = 0;
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        set.write({2, i * unit}, ++lsn, i);
+    }
+    for (unsigned pass = 1; pass <= 200; ++pass)
+    {
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            const key id{2, i * unit};
+            const auto now = pass * 8900ULL + random() % 500;
+            set.write(id, ++lsn, now);
+            if (random() % 8 == 0)
+            {
+                const auto source = lsn;
+                check(set.carry(id, source, ++lsn), "failed hot copy");
+            }
+        }
+        check(set.hot_pages() == 128 && !set.select({lsn, pass * 8900ULL + 500}).through, "early hot batch");
+    }
+    const auto turn = set.select({lsn, options.max_age_ms});
+    check(turn.write.size() == 128 && turn.carry.empty(), "missed absolute hot cohort");
+    for (const auto& item : turn.write)
+    {
+        check(item.first_ms == item.id.offset / unit, "rewrite reset the absolute deadline");
+    }
+}
+
 void replay_order()
 {
     dirty_set online(128);
@@ -415,6 +449,7 @@ void randomized()
 void shorafs_dirty_set_tests()
 {
     versions();
+    hot_deadlines();
     replay_order();
     ranges();
     placement();

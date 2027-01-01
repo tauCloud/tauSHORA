@@ -626,6 +626,7 @@ stripe_read_stats stripe_array::read_state::stats() const
         .degraded = degraded,
         .retries = retries,
         .member_read_bytes = member_bytes,
+        .inflight_bytes = inflight,
         .scan_refills = refills,
         .overlapping_refills = overlapping,
     };

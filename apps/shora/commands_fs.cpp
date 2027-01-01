@@ -5,6 +5,8 @@
 #include "../common/scrub_json.hpp"
 #include "commands.hpp"
 
+#include <chrono>
+
 namespace tau::shora::cli
 {
 namespace
@@ -258,6 +260,8 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
     const bool bind = op == "log-bind";
     std::optional<std::uint32_t> block;
     int first = 4;
+    const bool profile = op == "log-detach" && std::string_view(in.argv[first]) == "--profile";
+    first += profile;
     if (bind && std::string_view(in.argv[first]) == "--log-block")
     {
         require(in.argc > first + 1, errc::invalid, "expected --log-block 512 or 4096");
@@ -291,7 +295,19 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
     }
     else
     {
-        write_log_fence::detach(devices, id, logs);
+        write_log_fence::progress done;
+        if (profile)
+        {
+            using clock = std::chrono::steady_clock;
+            done = [start = clock::now()](std::string_view stage) mutable
+            {
+                const auto now = clock::now();
+                const std::chrono::duration<double> elapsed = now - start;
+                std::cerr << "log-detach " << stage << ' ' << elapsed.count() << " s\n";
+                start = now;
+            };
+        }
+        write_log_fence::detach(devices, id, logs, done);
     }
     std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"bound":)" << bind;
     if (block)

@@ -62,10 +62,11 @@ configured leg on a writable open.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
-The first installation takes at most 1,024 inline pages.
+Cap the first installation of a recovered dirty log at 1,024 pages.
 [Grouped installation](shorafs-logged.md#grouped-installation)
-can combine up to 16,384 pages of aligned inline overwrites in one
-64 MiB pack. Unchanged-size attribute records can join the group.
+can combine up to 16,384 inline pages in one 64 MiB pack, including
+aligned overwrites, appends, up to 8,192 new regular files and
+attribute records at unchanged size.
 Other inline turns take up to 1,024 records, or up to 2,560
 with at least 16 MiB dirty and no inline append burst. Each turn
 replays at most 128 MiB of direct overwrites including hidden versions.
@@ -77,17 +78,22 @@ Reopen reads the base and suffix into a shared table. Budget 64 bytes
 per logical slot plus directories and modified chunks. Drain and
 collection can leave the suffix in place. The worker rebuilds the
 dense tree in verified slices when the next ticket would exceed
-the arena or table limits. Offline detach finishes the conversion
+the arena or table limits. It can start earlier on an idle, empty log.
+Offline detach finishes the conversion
 even with no dirty log bytes.
 
 The first pending write schedules a log commit
 after 29 s, even for hot pages. Use fsync for a durability guarantee.
-Placement can start at 64 cold pages or after 30 s. The worker can
-retain rewritten pages for 30 minutes, with a 60 s idle limit. Pressure can force
-earlier placement. Above 50% pressure, writes sharing the log with
-inline data take turns on one admission clock. At 85% the spacing
-reaches the estimated cost of retiring a frame, capped at 10 ms
-between writes. Reads and barriers skip this delay.
+At 64 cold pages the worker looks for a quiet interval or a wide
+batch. It runs alongside light streams and [spaces turns](shorafs-random-writes.md#hdd-load)
+during seeks once half the observed room is gone.
+Cold pages become due at 30 s, hot pages at 60 s idle or
+30 minutes total. Pressure can force earlier placement.
+The [admission clock](shorafs-random-writes.md#admission) spaces
+writes only near the last turn of credits. Reads and barriers skip
+this delay. Size the [file arena](shorafs-random-writes.md#file-arena-for-a-log)
+with the log. Drain before downgrading a large log to a writer
+limited to 1,048,576 frames.
 
 Requests continue during background HDD checkpoints. The reference
 window counts superseded versions and scales with ring size from

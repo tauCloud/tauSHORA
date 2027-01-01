@@ -212,6 +212,11 @@ public:
     std::uint64_t service_delay_ms(std::size_t cold_pages = 0) const;
     bool needs_service(std::size_t cold_pages = 0) const;
     std::size_t background_budget() const;
+    // Distinct aligned 4 KiB overwrites still funded after reserves.
+    std::uint64_t write_room() const;
+    // Called between turns by the sole maintenance owner.
+    bool can_defer() const;
+    bool idle_fold_due() const;
     unsigned pressure_percent() const;
     log_credits credit_stats() const;
 

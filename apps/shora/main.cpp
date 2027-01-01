@@ -25,7 +25,7 @@ void print_help()
            "  fs admin SOCKET stripe-reads       Read RAID cache, prefetch and recovery counters\n"
            "  fs log-create PATH BYTES   Create a blank write log file\n"
            "  fs log-bind ID [--log-block 512|4096] (FILE FILE | --single FILE) MEMBERS...   Offline bind\n"
-           "  fs log-detach ID (FILE FILE | --single FILE) MEMBERS...   Offline detach after drain\n"
+           "  fs log-detach ID [--profile] (FILE FILE | --single FILE) MEMBERS...   Offline detach after drain\n"
            "  fs log-repair ID (FILE FILE | --single FILE) MEMBERS...   Repair native media offline while bound\n"
            "  fs media [--repair] MEMBERS...   Check or repair native replicas and data shards offline\n"
            "  fs list ID MEMBERS...   List Format 3 metadata with bounded namespace memory (JSON Lines)\n"

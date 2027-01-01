@@ -556,12 +556,13 @@ dirty_set::pack dirty_set::select(const request& turn)
         result.write.reserve(std::min(limit, size()));
     }
     bool partial = force || result.cleaning;
+    const auto hot_cut = due_ms <= turn.now_ms ? deadline(turn.now_ms, p.hot_batch_ms) : turn.now_ms;
     for (auto i = s.nodes[0].next; i && s.nodes[i].value.lsn <= turn.through; i = s.nodes[i].next)
     {
         // Never return a truncated carry list or split a transaction.
         require(result.write.size() + result.carry.size() < p.prefix_pages, errc::bounds, "dirty prefix too large");
         auto item = s.snapshot(i, turn.now_ms);
-        bool due = s.single(item).due <= turn.now_ms;
+        const bool due = s.single(item).due <= (item.hot ? hot_cut : turn.now_ms);
         if (pinned(item.id) || (item.hot && !due && !force))
         {
             result.carry.push_back(item);

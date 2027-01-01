@@ -142,7 +142,7 @@ def exercise(binary, kernel):
                 expected = b"".join(image(i) if i in changed else bytes(PAGE) for i in range(first, first + 256))
                 require(driver["read"](send, handle, first * PAGE, len(chunk)) == expected, ("wrong data", first))
         # Detach audits the entire fragmented file on all four members.
-        detach(timeout=300)
+        detach(timeout=300, profile=True)
         print("PASS random overwrites, drain, reopen and detach")
 
 

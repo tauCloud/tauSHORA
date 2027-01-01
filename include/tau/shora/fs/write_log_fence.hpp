@@ -4,6 +4,9 @@
 #include <tau/shora/meta/scrub.hpp>
 #include <tau/shora/meta/write_log.hpp>
 
+#include <functional>
+#include <string_view>
+
 namespace tau::shora
 {
 class stripe_array;
@@ -43,7 +46,14 @@ public:
         std::optional<std::uint32_t> log_block = {},
         arena_plan* plan = nullptr
     );
-    static void detach(const zoned_file_set& members, const std::string& volume, const write_log::devices& logs);
+    // Called after each offline stage, including repeated verification.
+    using progress = std::function<void(std::string_view)>;
+    static void detach(
+        const zoned_file_set& members,
+        const std::string& volume,
+        const write_log::devices& logs,
+        const progress& done = {}
+    );
 
     // Verify the base and replay under exclusive leases. Repair only
     // native media. Repeat after interruption, even with a committed suffix.
@@ -63,8 +73,8 @@ private:
     };
     static void resume(stripe_array& array);
     static void verify_checkpoint(stripe_array& array);
-    static void verify(stripe_array& array);
-    static write_log::binding detach_drained(shora_fs& fs, const write_log::devices& logs);
+    static void verify(stripe_array& array, const progress& done = {});
+    static write_log::binding detach_drained(shora_fs& fs, const write_log::devices& logs, const progress& done);
     static std::unique_ptr<stripe_array> open(
         const zoned_file_set& members,
         const std::string& volume,
@@ -80,7 +90,8 @@ private:
         const write_log::devices& logs,
         bool binding,
         std::optional<std::uint32_t> log_block = {},
-        arena_plan* plan = nullptr
+        arena_plan* plan = nullptr,
+        const progress& done = {}
     );
 };
 } // namespace tau::shora

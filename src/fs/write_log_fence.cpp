@@ -13,6 +13,14 @@ namespace
 namespace wl = write_log;
 namespace codec = wl::format_v3;
 
+void stage(const write_log_fence::progress& done, std::string_view name)
+{
+    if (done)
+    {
+        done(name);
+    }
+}
+
 // The same interrupted format must regenerate the same bytes, even if
 // neither head survived. The store incarnation is random and the sequence
 // cannot recur after detach. Include both rosters in their original order.
@@ -253,9 +261,15 @@ write_log::binding write_log_fence::bind(
     return transition(members, volume, logs, true, log_block, plan);
 }
 
-void write_log_fence::detach(const zoned_file_set& members, const std::string& volume, const wl::devices& logs)
+void write_log_fence::detach(
+    const zoned_file_set& members,
+    const std::string& volume,
+    const wl::devices& logs,
+    const progress& done
+)
 {
-    transition(members, volume, logs, false);
+    transition(members, volume, logs, false, {}, nullptr, done);
+    stage(done, "finish");
 }
 
 // Keep the audit assembly private. In particular, a writable *log*
@@ -370,7 +384,7 @@ void write_log_fence::verify_checkpoint(stripe_array& array)
     store.verify_bank(store.sequence(), store.log_fence());
 }
 
-void write_log_fence::verify(stripe_array& array)
+void write_log_fence::verify(stripe_array& array, const progress& done)
 {
     verify_checkpoint(array);
     native_media_audit report{};
@@ -381,8 +395,11 @@ void write_log_fence::verify(stripe_array& array)
         array.options_.journal_cache_bytes
     );
     array.audit_journal(report, reader.recover());
-    array.audit_replicas(report, false);
+    stage(done, "journal");
+    array.audit_replicas(report, false, true);
+    stage(done, "replicas");
     array.audit_stripes(report);
+    stage(done, "stripes");
     report.complete = true;
     require(report.clean(), errc::corrupt, "write log checkpoint failed verification");
 }
@@ -491,7 +508,7 @@ scrub_report write_log_fence::repair(const zoned_file_set& members, const std::s
     return report;
 }
 
-write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devices& logs)
+write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devices& logs, const progress& done)
 {
     auto& array = fs.array_;
     auto& store = array.store_;
@@ -548,14 +565,16 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         }
     }
     store.verify_bank(store.sequence(), fence, true);
+    stage(done, "anchors");
     if (converting && fs.delta_slots_)
     {
         // Keep the fence and anchors through this publication. Compute
         // the receipt against the newly certified flat predecessor.
         array.checkpoint_only_ = true;
         fs.fold_deltas();
-        verify(array);
-        return detach_drained(fs, logs);
+        stage(done, "fold");
+        verify(array, done);
+        return detach_drained(fs, logs, done);
     }
     store.detaching_ = std::move(record.bytes);
     if (converting)
@@ -565,7 +584,8 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         fs.log_points_.reset();
         shora_fs::edit(fs).publish();
         array.flush();
-        verify(array);
+        stage(done, "publish");
+        verify(array, done);
     }
     if (store.sequence() < target)
     {
@@ -574,7 +594,9 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
     }
     store.verify_bank(target - 1, {});
     store.verify_bank(target, {});
+    stage(done, "banks");
     const shora_fs ordinary(array, fs.volume_, shora_fs::mode::check, 0, 3, fs.lease_, nullptr);
+    stage(done, "ordinary");
     return config;
 }
 
@@ -584,7 +606,8 @@ write_log::binding write_log_fence::transition(
     const wl::devices& logs,
     bool binding,
     std::optional<std::uint32_t> log_block,
-    arena_plan* plan
+    arena_plan* plan,
+    const progress& done
 )
 {
     require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
@@ -601,7 +624,9 @@ write_log::binding write_log_fence::transition(
         "write log needs the exact healthy native roster"
     );
     native_media_audit report{};
-    stripe_array array({report, true, true}, std::move(selected), members.data);
+    // Keep decoded leaves from the physical allocator walk for the
+    // canonical comparison and subsequent filesystem check.
+    stripe_array array({report, true, true, 8192, "fs/" + volume, 65536}, std::move(selected), members.data);
     auto& store = array.store_;
     require(
         array.format_version() == 9 && !store.maintenance(),
@@ -611,14 +636,18 @@ write_log::binding write_log_fence::transition(
     check_devices(members, store, logs);
     const auto leases = acquire_logs(logs);
 
-    array.audit_replicas(report, false);
+    stage(done, "assemble");
+    array.audit_replicas(report, false, true);
+    stage(done, "replicas");
     array.audit_stripes(report);
+    stage(done, "stripes");
     report.complete = true;
     // Only the final certificate fan-out may be incomplete. Verify it
     // separately below, after matching the log and previous generation.
     report.checkpoint_errors = 0;
     require(report.clean(), errc::corrupt, "write log requires clean native media and journal");
     shora_fs fs(array, volume, shora_fs::mode::check, 0, 3, {}, nullptr, shora_fs::log_access::audit);
+    stage(done, "filesystem");
     const auto index = "fs/" + volume;
     require(
         fs.format_version() == 3 && array.indexes_.at(index).owner == volume,
@@ -632,7 +661,7 @@ write_log::binding write_log_fence::transition(
         && (fs.log_points_ || !store.detach_receipt().empty()
             || (!fence.empty() && array.journal_layout().epoch == store.sequence())))
     {
-        return detach_drained(fs, logs);
+        return detach_drained(fs, logs, done);
     }
     auto base = store.sequence();
     std::uint32_t alignment = 0;

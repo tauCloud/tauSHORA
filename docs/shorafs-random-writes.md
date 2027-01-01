@@ -44,8 +44,309 @@ cannot isolate actual seek latency, cache hits or idle time.
 
 ## Admission
 
-Above 50% pressure, WRITE callbacks reserve successive times on one
-clock. Spacing is worker time per retired frame (10 µs–20 ms) times
+For a one-page rewrite let R be the least remaining allowance in
+frames, padded tail positions, append pages and sets of 25 file slots.
+Exclude mandatory copies and the GC reserve. From 8 MiB discount
+the rest of the floor segment. A partial turn can return frames
+before any segment is reusable. The shared clock uses wall ns per
+retired frame C, initially 351,000 from the hardware run. Clamp
+a sample to 10 µs–20 ms. Replace C at 512 frames or more, otherwise
+give the sample weight ¼.
+
+For turn budget B, estimate time left L as the positive remainder of
+B × C plus ¼ of B × C for error. At depth 32 the last safe point
+at retirement speed is T = floor(L / C) + 32 credits. Ramp linearly
+from zero spacing at 2T to C at T. Below T use the larger of C and
+L / max(1, R − 32). Cap spacing at 10 ms and cancel outstanding waits
+at turn completion. A fresh 16,384-page turn starts pacing with
+41,024 credits left, 4.4% of a funded 4 GiB ring. Halfway through
+that turn it needs 24,640. Between turns the threshold is 64.
+
+This is a forecast for 4 KiB writes. A shorter cut, a delayed fold,
+more callers or larger requests can still exhaust credits. Hard checks
+and retry remain authoritative. Reads and barriers bypass pacing.
+
+### HDD load
+
+Sample native member bytes, requests and bytes in flight at worker
+decisions, every 8 ms while deferring. Positive changes in referenced
+pages count direct traffic. This misses references retired between
+samples and unrelated device users. Protect a read sample of at most
+128 KiB for 64 ms, extended to 160 ms on repeated activity. With
+reads still in flight protect a mean of at most 128 KiB per command
+or an interval without a new command. A depth-one seek stream can
+be busy at under 1 MiB/s.
+
+Let P be the largest room seen at a deferral decision. At R ≤ P/2
+start placing cold groups even during seeks. Allow a gap of 2R/P
+times the preceding turn, measured from the first ready probe. This
+gives reads one turn at half full and less as room falls. Resume
+unrestricted seek deferral at 60% free. Deadlines take precedence.
+
+Average bandwidth over at least 40 ms so a single 1 MiB sample does
+not hide a light stream. Enter busy at 128 MiB/s, sustain at 80 MiB/s
+and hold for 64 ms. For lighter traffic within 96 ms space turns by
+the previous turn's duration.
+
+At 64 cold pages, coalesce until 48 ms without a new record, one
+second of arrivals or 17,408 cold pages. The last case leaves room
+for a 16,384-page pack and a tail to detect rewrites. Stop yielding
+with at most two batches of credits, on deadlines, forced sweeps,
+repair or a waiting caller. A running turn cannot yield the disks
+instantly. A [fold](rfcs/0053-shorafs-slot-deltas.md#folding) can
+now use empty-log intervals. The next installation still has to
+finish an interrupted fold.
+
+### Burst model
+
+Run `shora_fs_log_policy` with benchmarks enabled. Depth 32, 927,690
+distinct page credits, constant offers without catch-up, two bursts
+separated by 30 s idle. Charge 180 ms per turn plus a linear transfer
+term calibrated to 2,850, 12,000 or 30,000 pages/s at full width.
+This isolates queueing. It omits foreground CPU, folds, segmentation
+at release, replacement and the short recovery turn.
+
+At 12,000/s, admissions in thousands, old → new. Idle is the new
+backlog before the second burst. A second burst can lose throughput
+because the first consumed more credits.
+
+| Offered/s | Seconds | First | Idle | Second |
+|---:|---:|---:|---:|---:|
+| 10,000 | 10 / 30 / 60 | 100 / 300 / 600 both | 0 | 100 / 300 / 600 both |
+| 30,000 | 10 | 300 both | 0 | 300 both |
+| 30,000 | 30 | 900 both | 195 | 895 → 900 |
+| 30,000 | 60 | 1,496 → 1,620 | 555 | 1,087 → 1,080 |
+| 100,000 | 10 | 830 → 1,000 | 525 | 514 → 505 |
+| 100,000 | 30 | 1,138 → 1,265 | 561 | 722 → 720 |
+| 100,000 | 60 | 1,505 → 1,625 | 560 | 1,080 both |
+
+Pacing delay in ms, p50 / p95 / p99, for 300 s at 100,000/s.
+Centre the two-second transition on capacity / (offer − service),
+the fill time without pacing at constant service. These exclude
+device and callback latency. There were no hard refusals in the
+model. Sustained arrivals still converge to service.
+
+| Service/s | Clock | Before | Transition | After |
+|---:|---|---|---|---|
+| 2,850 | old | 0 / 1.07 / 1.53 | 2.10 / 2.79 / 2.79 | 11.23 all |
+| 2,850 | new | 0 all | 0 / 4.77 / 5.90 | 11.25 all |
+| 12,000 | old | 0 / 0.86 / 1.09 | 1.37 / 1.52 / 1.52 | 2.67 all |
+| 12,000 | new | 0 all | 0 / 2.52 / 2.53 | 2.67 all |
+| 30,000 | old | 0 / 0.61 / 0.74 | 0.82 / 0.89 / 0.98 | 1.07 all |
+| 30,000 | new | 0 all | 0.58 / 1.06 / 1.06 | 1.07 all |
+
+### Foreground traffic
+
+Compare `d5d9cd5` and the first load-aware worker with `shora_fs_log_contention 6`.
+Timed RAID10 and log devices, one thread offering 10,000 distinct
+rewrites/s and a second file on the same array. Count foreground
+operations started in six seconds. Streams use 1 MiB, random reads
+4 KiB. Full means no rate limit. Wall time includes CPU and scheduling.
+
+| Foreground | Operations old → new | Foreground p99 ms | Random writes |
+|---|---:|---:|---:|
+| Read 50 MiB/s | 300 → 300 | 150 → 217 | 59,984 → 59,999 |
+| Read 200 MiB/s | 957 → 1,156 | 89 → 80 | 58,330 → 59,854 |
+| Read full | 1,149 → 1,088 | 50 → 75 | 31,856 → 59,683 |
+| Write 50 MiB/s | 116 → 140 | 725 → 698 | 39,194 → 39,975 |
+| Write 200 MiB/s | 116 → 154 | 726 → 787 | 42,174 → 39,971 |
+| Write full | 107 → 152 | 721 → 723 | 42,774 → 39,969 |
+| Read depth 1 | 366 → 433 | 124 → 88 | 59,792 → 60,000 |
+| Read depth 32 | 1,548 → 2,264 | 443 → 206 | 59,913 → 60,000 |
+
+At full read rate the 5% loss bought 87% more random writes.
+Full stream writes rose 42% at 7% fewer random writes. Neither
+writer reached 50 MiB/s in this mix. Seek protection held back
+all placement during both random reads, previously 35,136 and
+34,080 pages. Tail changes varied across runs. In four seconds
+depth-one p99 went from 104 to 132 ms even with no installation.
+
+### Sustained foreground load
+
+Run `shora_fs_log_contention 120 random`, then replace `random` with
+`read` and `write`. Same timed members, two dense 512 MiB files, 512 MiB
+log with 112,778 overwrite credits. Offer 3,000 scattered pages/s
+for two minutes alongside one foreground request at a time. Then
+stop the foreground traffic and offer scatter writes without sleeps.
+Count admissions before the first pacing wait. A retry can come
+earlier. Installation continues during the burst.
+
+Compare deferral down to two groups with the half-room policy.
+Each run accepted 359,905–360,000 sustained writes without pacing.
+Foreground rates are reads/s for seeks and MiB/s for streams offered
+40 MiB/s.
+
+| Foreground | Burst writes | Rate | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| 4 KiB seeks | 27,238 → 61,219 | 93.5 → 92.0 | 10.55 both | 53.73 → 53.72 |
+| 1 MiB reads | 100,241 → 104,180 | 40 both | 0.60 both | 46.95 → 46.92 |
+| 1 MiB writes | 76,324 → 78,759 | 39.8 → 39.6 | 0.56 both | 478 → 467 |
+
+During seeks, placement rose from 278,528 to 311,296 pages. Two
+earlier pairs admitted 27,221 → 60,016 and 27,223 → 51,794 burst
+writes. Read p99 rose from 51.39 to 53.73 and 52.79 to 59.75 ms.
+Neither seeks nor sequential reads led to a burst retry.
+
+The streams already installed over 341,000 pages before the burst.
+After the write stream each burst saw one retry, after 3,638 → 3,513
+writes. In an earlier pair that burst went from 83,829 to 75,130
+before pacing. Retirement at arrival and during the burst can move
+the pacing point by whole turns.
+
+In a six-second recheck against the two-group policy, neither depth
+1 nor 32 placed any pages. Respective read p99 went from 97 to
+84 ms and 187 to 189 ms. Counting only the aggregate bytes missed
+queued seeks and raised depth-32 p99 to 273 ms. At full sequential
+read rate the half-room run served 1,637 reads against 1,792,
+p99 60 against 35 ms, while installing 14,624 against 7,264 pages.
+At 200 MiB/s offered writes it served 228 against 232 stream
+requests and 43,583 against 47,387 random writes. The short runs
+include partial turns and host load.
+
+### Threaded dispatch
+
+Use `tests/integration/shorafs-log-policy.py "$bin"` on disposable
+regular files. The driver sends waves of up to 32 requests, with
+one stream slot when due. Add `--mounted` for kernel FUSE.
+
+```sh
+test=tests/integration/shorafs-log-policy.py
+for case in mix random files
+do
+    python3 "$test" "$bin" --mounted --case "$case"
+done
+for case in random read write
+do
+    python3 "$test" "$bin" --mounted --case "$case" --sustained --seconds 120 --iops 3000 --log-mib 512
+done
+for rate in 10000 30000 100000
+do
+    for seconds in 10 30 60
+    do
+        python3 "$test" "$bin" --mounted --case burst --iops "$rate" --seconds "$seconds"
+    done
+done
+python3 "$test" "$bin" --mounted --case overload --iops 100000 --seconds 60 --log-mib 32
+```
+
+For the three `--sustained` cases above, omit `--mounted` to send
+packets directly. One run per build on shared regular files, before
+and after limiting seek deferral. Foreground rates in reads/s or
+MiB/s. Each wave waits for all its replies.
+
+| Foreground | Scatter writes/s | Rate | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| 4 KiB seeks | 1,747 → 2,709 | 164 → 516 | 0.100 → 0.069 | 4.71 → 3.86 |
+| 1 MiB reads | 964 → 1,506 | 30.3 → 39.3 | 2.44 → 1.93 | 41.2 → 17.4 |
+| 1 MiB writes | 430 → 412 | 13.4 → 12.8 | 2.95 → 2.77 | 2,147 → 2,525 |
+
+No sustained pacing. The write stream saw 33 → 37 refused waits.
+Probe pacing and refusals every 256 burst writes (1,024 mounted).
+After the old write stream the first wait came after 3,584–3,839
+writes. The other five bursts reached the 262,144 offer limit
+without either wait. Host service limited the offered workloads.
+The write stream missed 40 MiB/s on both builds and its p99 rose
+18%. The packet results do not isolate the effect of the policy.
+
+Packet bursts, 4 GiB log, random offsets in a sparse 256 MiB file.
+Each cell gives first writes / dirty pages after 30 s idle / second
+writes. Each row uses the same offered limit for both bursts.
+
+| Offer/s | 10 s | 30 s | 60 s |
+|---:|---:|---:|---:|
+| 10,000 | 18,240 / 0 / 15,104 | 43,584 / 13 / 51,552 | 79,968 / 25,622 / 53,856 |
+| 30,000 | 18,272 / 0 / 12,192 | 31,008 / 0 / 42,272 | 91,264 / 29,520 / 51,456 |
+| 100,000 | 8,256 / 33 / 14,560 | 37,088 / 0 / 64,160 | 66,400 / 16,440 / 47,072 |
+
+All 18 bursts had zero pacing and refusal waits. With concurrent
+tests on shared storage actual rates were only 757–2,065/s.
+Per-burst p99 was 9.4–19.2 ms, maximum up to 27.2 s. These runs
+exercise the scheduler and replay. They cannot validate the offered
+Optane rates or guarantee an empty log after idle.
+
+Five-second packet probes used separate dense fixtures at 50, 200
+and unrestricted MiB/s. Achieved reads were 27.0, 8.0 and 40.4 MiB/s,
+writes 2.2, 3.5 and 13.8 MiB/s. A single write took 25.2 s.
+Depth 1 and 32 random reads after 4,096 dirty writes gave 6,035
+and 1,562 reads/s, p99 1.06 and 6.81 ms. Each case verified samples
+on reopen. An earlier trial draining between rates exceeded the
+60 s shutdown timeout. Use the timed members above for comparisons.
+
+Packet dispatch on shared storage, 32 MiB leg, last command without
+`--mounted`. Split at the first batch reporting pacing or refusal,
+including that batch in the first second. Response p50 / p95 / p99
+in ms. These waves include the time to submit later packets.
+
+| Phase | Old | New |
+|---|---:|---:|
+| Before | 0.30 / 4.01 / 30.24 | 0.36 / 4.30 / 11.97 |
+| First gated second | 1.18 / 8.10 / 11.49 | 4.52 / 2,303 / 2,303 |
+| After | 26.52 / 1,692 / 3,948 | 13.66 / 1,528 / 3,193 |
+
+First pacing moved from 2,752 to 5,120 completed writes, throughput
+from 139 to 185/s and maximum latency from 8.77 to 4.65 s. No
+refusals in either run. Delaying pacing raised the transition tail.
+A 3.55 s maximum **before** pacing shows the remaining stalls.
+
+100,000 creates with one page each took 122 and 110 s before sync.
+With [larger create groups](shorafs-logged.md#sequential-slot-deltas)
+the same packet workload took 40.19 s with the old short tail and
+70.50 s with grouped tails. All passed sampled replay. Shared storage
+times varied even for the same build.
+
+Run `python3 tests/integration/shorafs-random-writes.py "$bin"`
+on a dense file. In consecutive standalone runs of 65,536 writes,
+batches fell from ten to five. Median latency rose from 0.910 to
+0.941 ms, p99 fell from 322 to 24 ms, sync took 21.1 and 19.2 s
+and drain finished at 25.4 and 22.0 s. Both passed reopen, full
+byte comparison and detach.
+
+Times varied with load. Earlier runs reached sync in 35.9 and
+50.6 s with p99 of 749 and 700 ms. A concurrent pair took 230
+and 205 s to sync. Both completed drain and byte comparison, then
+exceeded the 300 s detach timeout. These runs do not establish
+a hardware throughput gain.
+
+### Detach after drain
+
+Run `shora_fs_log_mixes detach` on the virtual member clock. Dense
+512 MiB file, 65,536 distinct 4 KiB overwrites, 64 KiB units, RAID10.
+Time starts after drain. Compare the same scatter before and after
+ordering the verification reads. Count seeks over all four members.
+
+| Stage | Seconds | Seeks |
+|---|---:|---:|
+| Map and index replicas, three passes | 232.618 → 0.401 | 67,220 → 64 |
+| File checks before and after conversion | 291.513 → 1.944 | 39,090 → 136 |
+| Stripes including redundancy, three passes | 8.805 → 6.480 | 246 → 12 |
+| Fold | 0.231 both | 32 both |
+| Whole detach | 533.947 → 9.838 | |
+
+The allocator walk can now retain 65,536 file and 8,192 checksum
+pages. Compare up to 32 MiB of canonical map or index pages in
+physical order, reading up to 2 MiB per replica. A gap counts
+against a twofold transfer limit. For unbounded Format 3 checks
+sort up to 262,144 proof intervals by volume address. Coalesce
+adjacent or overlapping ranges in one zone up to 1 MiB. Check
+every CRC interval, including the hidden ends of slices.
+
+Each file pass now reads 768 MiB in 392 member commands. The stripe
+passes still read 4.5 GiB together. Drain pays for dirty data.
+[Detach](durability.md#bound-log-verification) must also verify clean
+data and unrelated native stripes. Its time scales with the whole
+base. Larger trees or scattered proofs can exceed the sorting windows.
+
+The packet fixture with `log-detach --profile` took 17.23 and 16.71 s
+on regular files. Both file checks together fell from 5.28 to 2.15 s.
+Fold, publication and final banks took 11.22 s in the second run.
+A repeat with the final packet test recorded 20.08 s across all
+detach stages. No rerun reproduced the 300 s timeout. The model
+isolates the cost of seeks. It cannot explain a particular host pause.
+
+### Original clock
+
+Above 50% pressure, WRITE callbacks reserved successive times on one
+clock. Spacing was worker time per retired frame (10 µs–20 ms) times
 `(min(pressure - 50, 35) / 35)^3`, capped at 10 ms. A turn of 512+
 frames resets the estimate. Smaller turns have weight ¼. Waiting
 releases the guard. Reads and barriers bypass pacing. At 85% the
@@ -300,7 +601,7 @@ counters. Divide stage deltas by completed turns for a time budget.
   guard reacquisition, including retries for direct appends. Counts
   end in `_waits`. Waiters overlap each other and the worker.
 * `log_min_free_*` and `log_peak_*_percent` are lifetime extrema for
-  `ring_bytes`, `frames`, `append_pages` and `slots`. They use pacing's
+  `ring_bytes`, `frames`, `append_pages` and `slots`. They use cleaning's
   reserves and denominators at open, admission and credit refresh.
   Compare the percentages. The underlying capacities can change.
 
@@ -335,16 +636,15 @@ a hint. Bind still succeeds. A log size alone cannot determine a
 volume default. For Format 3 distinct aligned overwrites use
 
 ```
-F = min(1,048,576, (segments - 1) × floor((segment_bytes - 4096) / (4096 + log_block)))
+F = min(16,777,216, (segments - 1) × floor((segment_bytes - 4096) / (4096 + log_block)))
 arena pages = ceil((live slots + 25 × F + growth slots) / 24) + extra arena pages
 ```
 
 The hint uses the audited live base and zero for the two future
 terms. Add fragmentation and namespace growth separately. A second
 tree for folding would add its own arena term. Discount one partial
-floor, skip each segment header and use the smaller leg. Pressure
-crosses 50 at 51% of capacity. Funding only 51% of F in slots
-would move the slot trigger to about 26% of F.
+floor, skip each segment header and use the smaller leg. A smaller
+slot allowance can exhaust write credits while the ring has space.
 
 * With 8 MiB segments, allow about 242,534 pages per GiB of log at
   512-byte alignment or 136,400 at 4 KiB, up to the frame limit.
@@ -361,6 +661,53 @@ would move the slot trigger to about 26% of F.
   funds the 512-byte ring up to 1,973,574 live slots. Allow 1,315,870
   pages for a fully fragmented 32 GiB file with the same inode cost.
   Append space and individual edit fit still limit installation.
+
+### Larger legs
+
+Start with **32 GiB** on a 375 GB Optane with 32–64 GiB RAM and
+512-byte log alignment. It covers six million distinct writes
+(60 s at 100,000/s with no retirement) if the array also funds
+the slots and append space. At 4 KiB alignment it holds only
+4,188,162 such frames. Use the reported allowance. Bind still takes
+an explicit size. Drain before opening with an older writer.
+
+Log term alone at 512 bytes, 8 MiB segments. Tracking and temporary
+replay space are estimates for distinct 4 KiB writes using the
+[glibc measurements](shorafs-logged.md#memory-at-the-frame-limit).
+Count 248 + 85.5 bytes per frame, 144 per dirty offset, 96 per
+reserved dirty entry and about 85 per dirty page for replay scratch.
+
+| Leg GiB | Frames | Arena pages | Arena GiB/member | Tracking GiB | Scratch GiB | Scan at 2 GiB/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 3,721,674 | 3,876,744 | 14.79 | 1.99 | 0.29 | 8 s |
+| 32 | 7,446,986 | 7,757,278 | 29.59 | 3.98 | 0.59 | 16 s |
+| 64 | 14,897,610 | 15,518,344 | 59.20 | 7.96 | 1.18 | 32 s |
+
+Also budget the 64 MiB image cache, 16 MiB pending group, 16 MiB
+direct queue, native cache, [installer](shorafs-logged.md#grouped-installation),
+names, indexes and 64 bytes per logical slot for a delta table.
+Above 8,388,608 logical slots deltas cannot grow. Flat CoW can
+limit service well before exhausting the arena. A 64 GiB leg leaves
+only 1,258,872 arena pages for the base and growth at the maximum
+arena size.
+
+A restart decodes every frame and sorts the surviving offsets.
+Budget 4, 8 or 16 times the frame work of 4 GiB plus O(D log D)
+for D distinct images. An online AVL update adds roughly 2, 3 or
+4 levels at the same fill fraction. The scan column counts transfer
+only.
+
+Run `python3 tests/integration/shorafs-log-restart.py "$bin" --log-gib 16 --helper`.
+A full sparse 16 GiB log reopened with all 3,721,674 frames,
+3,006,248 dirty pages and the same 17,163,089,408 occupied bytes.
+Peak child RSS across fill and open was 2,191 MiB. Writable open
+took 302 s wall and 69 CPU seconds on shared storage with concurrent
+tests. Extrapolating at that cost per frame gives 605 / 138 s
+and 1,210 / 276 s wall / CPU for 32 and 64 GiB. These are estimates.
+The earlier 6.73 s dense 4 GiB open would instead project to 54 and
+108 s wall. Measure restart on the intended host before deployment.
+
+### Original arena comparison
 
 ```sh
 bin=bld/linux/x86_64/release

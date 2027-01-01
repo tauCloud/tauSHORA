@@ -20,11 +20,12 @@ def require(ok, what):
 
 
 @contextmanager
-def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_timeout=30, pass_fds=()):
+def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_timeout=30, pass_fds=(),
+            startup_timeout=30):
     daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members], stdout=trace, stderr=stats, pass_fds=pass_fds)
     stopped = False
     try:
-        for _ in range(300):
+        for _ in range(10 * startup_timeout):
             if os.path.ismount(point):
                 break
             require(daemon.poll() is None, "mount exited")

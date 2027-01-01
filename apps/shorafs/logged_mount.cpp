@@ -412,6 +412,7 @@ log_maintenance::log_maintenance(logged_mount& fs)
 {
     if (fs.writable())
     {
+        recovering_ = fs.session_.stats().dirty_bytes != 0;
         worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 }
@@ -528,22 +529,17 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
     trace_wait("locked");
     if (write && fs_.writable() && !failure_)
     {
-        // Space writes on one clock. Independent sleeps per callback
-        // would multiply the offered rate by queue depth. Ramp up to the
-        // observed retirement cost while a whole segment is still free.
-        const auto used = fs_.session_.pressure_percent();
         const auto space = fs_.session_.stats();
-        if (used > 50 && space.reserved_pages && space.free_frames)
+        if (space.reserved_pages && space.free_frames)
         {
-            const auto excess = std::min(used - 50, 35U);
             const auto now = monotonic_ns();
-            const auto due = std::max(now, next_write_);
-            // Do not accumulate seconds of timer debt behind a slow
-            // checkpoint. Actual shortages still wait for retirement.
-            const auto delay = frame_ns_ * excess * excess * excess / (35ULL * 35 * 35);
-            next_write_ = due + std::min(delay, 10'000'000ULL);
-            fs_.wake_.wait_for(lock, std::chrono::nanoseconds(due - now), [&] { return failure_ != nullptr; });
-            fs_.profile_.pacing.add(monotonic_ns() - now);
+            const auto delay = pacing_.reserve(now, fs_.session_.write_room());
+            if (delay)
+            {
+                const auto turn = turns_;
+                fs_.wake_.wait_for(lock, std::chrono::nanoseconds(delay), [&] { return turns_ != turn || failure_; });
+                fs_.profile_.pacing.add(monotonic_ns() - now);
+            }
         }
     }
     if (!barrier)
@@ -595,6 +591,8 @@ void log_maintenance::reschedule()
 void log_maintenance::run(std::stop_token stop)
 {
     std::uint64_t previous = 0;
+    std::uint64_t previous_ms = 0;
+    drive_load load;
     std::unique_lock lock(fs_.mutex_);
     while (!stop.stop_requested())
     {
@@ -605,6 +603,13 @@ void log_maintenance::run(std::stop_token stop)
             {
                 fs_.wake_.wait(lock, stop, [&] { return !resuming_; });
                 continue;
+            }
+            // A clean suffix has no log deadline. Allow foreground
+            // work to arrive before starting an optional fold.
+            const bool idle = deadline_ == clock::time_point::max() && fs_.session_.idle_fold_due();
+            if (idle)
+            {
+                deadline_ = clock::now() + std::chrono::milliseconds(250);
             }
             const auto until = deadline_;
             if (until > clock::now())
@@ -620,11 +625,39 @@ void log_maintenance::run(std::stop_token stop)
                 fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(1), [&] { return waiting_ != 0; });
                 continue;
             }
+            const auto space = fs_.session_.stats();
+            const auto now = monotonic_ns() / 1000000;
+            const auto reads = fs_.session_.read_stats();
+            load.sample(
+                now,
+                reads.member_read_bytes,
+                reads.member_reads,
+                reads.inflight_bytes,
+                space.referenced_pages * 4_KiB
+            );
             if (!waiting_ && !fs_.session_.needs_service())
             {
+                if (!idle || !load.quiet(now) || !fs_.session_.idle_fold_due())
+                {
+                    continue;
+                }
+            }
+            if (!waiting_ && fs_.session_.can_defer()
+                && load.defer(
+                    now,
+                    space.visible,
+                    (space.dirty_bytes - space.retained_bytes) / 4_KiB,
+                    fs_.session_.write_room(),
+                    previous_ms
+                ))
+            {
+                // Recheck both the deadlines and the load, including
+                // when no request follows the last one in a burst.
+                fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(8), [&] { return waiting_ != 0; });
                 continue;
             }
-            started_ = fs_.session_.stats().applied;
+            load.started();
+            started_ = space.applied;
             fs_.serving_ = true;
             trace_wait("turn");
             const auto cpu = worker_cpu_ns();
@@ -632,13 +665,15 @@ void log_maintenance::run(std::stop_token stop)
             // The first credits can cost a recovery fold plus a pack.
             // A mixed turn can need a native barrier on either side
             // of placement. Leave room for both at shutdown.
-            const auto space = fs_.session_.stats();
             const bool short_turn = waiting_ && !space.free_frames;
             auto budget = short_turn ? logged_session::batch_pages : fs_.session_.background_budget();
-            if ((!fs_.background_ || space.free_frames <= logged_session::batch_pages) && space.dirty_bytes)
+            if (((!fs_.background_ && (recovering_ || fs_.session_.write_room() < 2 * budget))
+                 || space.free_frames <= logged_session::batch_pages)
+                && space.dirty_bytes)
             {
                 budget = std::min<std::size_t>(budget, 1024);
             }
+            pacing_.begin(start, budget);
             auto result = fs_.session_.background_step(
                 lock,
                 budget,
@@ -667,12 +702,8 @@ void log_maintenance::run(std::stop_token stop)
             }
             previous = end;
             fs_.profile_.add(result.timing, end - start, worker_cpu_ns() - cpu, result.pages);
-            if (result.edits && frames)
-            {
-                const auto cost = (end - start) / frames;
-                const auto sample = std::clamp<std::uint64_t>(cost, 10000, 20000000);
-                frame_ns_ = frames >= 512 ? sample : (3 * frame_ns_ + sample) / 4;
-            }
+            pacing_.finish(end, result.edits ? frames : 0);
+            previous_ms = (end - start) / 1000000;
             fs_.account(result);
             fs_.background_ += result.edits;
         }

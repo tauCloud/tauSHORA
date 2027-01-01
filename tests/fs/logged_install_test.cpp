@@ -299,6 +299,9 @@ void grouped_attributes()
             }
             if (i % 1000 == 500)
             {
+                const auto ino = fs.create("mixed-" + std::to_string(i)).ino;
+                fs.append(ino, byte_buffer(16_KiB, 93));
+                fs.append(other, byte_buffer(64_KiB, 41));
                 shora_fs::attribute_change change{};
                 change.mode = 0600U + i / 1000;
                 fs.set_attributes(other, change);
@@ -306,13 +309,19 @@ void grouped_attributes()
         }
         fs.sync();
         const auto result = fs.background_step(guard, fs.background_budget(), true);
-        check(result.pages == count && result.edits == 1, "attributes split a group");
+        check(result.pages == count + 100 && result.edits == 1 && result.deltas, "creates or appends split a group");
         check(fs.stats().applied == fs.stats().visible, "attribute edits left behind");
         last = *fs.stat(2);
         check(last->attrs.atime_ns > 0 && (fs.stat(other)->attrs.mode & 0777U) == 0604, "lost attributes");
     }
     logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
     check(fs.stat(2)->attrs == last->attrs, "lost grouped access time");
+    check(fs.read(fs.lookup("other")->ino, 0, 320_KiB) == byte_buffer(320_KiB, 41), "lost grouped append");
+    for (unsigned i = 500; i < count; i += 1000)
+    {
+        const auto ino = fs.lookup("mixed-" + std::to_string(i))->ino;
+        check(fs.read(ino, 0, 16_KiB) == byte_buffer(16_KiB, 93), "lost grouped create");
+    }
     for (unsigned i = 0; i < count; ++i)
     {
         check(
@@ -321,6 +330,75 @@ void grouped_attributes()
         );
     }
     fs.audit();
+}
+
+// Fresh data belongs to the same link that the create introduces.
+// Include both inline and continued names under two different parents.
+void grouped_files()
+{
+    const installation disk(raid_layout::raid10, 64_KiB, true);
+    std::uint64_t folder = 0;
+    std::vector<unsigned> order(large);
+    std::iota(order.begin(), order.end(), 0U);
+    std::mt19937 rng(712); // NOLINT(bugprone-random-generator-seed) Reproduce name order.
+    std::shuffle(order.begin(), order.end(), rng);
+    const auto name = [](unsigned i)
+    { return (i % 3 ? "file-" : "name-that-needs-an-extra-slot-") + std::to_string(i); };
+    const auto parent = [&](unsigned i) { return i % 2 ? folder : logged_session::root; };
+    const auto bytes = [](unsigned i) { return byte_buffer(page, static_cast<std::uint8_t>(1 + i % 251)); };
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        folder = fs.mkdir("dir").ino;
+        fs.drain();
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard, large, true);
+        }
+        for (auto i : order)
+        {
+            fs.write(fs.create(name(i), parent(i)).ino, 0, bytes(i));
+        }
+        fs.sync();
+        check(fs.can_defer(), "cold creates bypassed coalescing");
+        const auto result = fs.background_step(guard, fs.background_budget(), true);
+        check(result.pages == large && result.edits == 1 && result.deltas, "split fresh file group");
+        check(fs.stats().visible == fs.stats().applied, "missed fresh file frame");
+        for (unsigned i = large; i < large + 512; ++i)
+        {
+            fs.write(fs.create(name(i), parent(i)).ino, 0, bytes(i));
+            order.push_back(i);
+        }
+        fs.sync();
+        const auto tail = fs.background_step(guard, fs.background_budget(), true);
+        check(tail.pages == 512 && tail.edits == 1 && !tail.refusals, "split small file tail");
+    }
+
+    const installation cold(disk, policy::drop_all);
+    {
+        const logged_session fs(cold.members(), "vol", cold.logs(), mode::read_only);
+        for (auto i : order)
+        {
+            const auto item = fs.lookup(name(i), parent(i));
+            check(item && fs.read(item->ino, 0, page) == bytes(i), "lost fresh name or data");
+        }
+    }
+
+    auto members = cold.members();
+    const auto clock = std::make_shared<timing_model>(4);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        const auto timed = make_timed_member(clock, i, members.metadata[i], members.data[i]);
+        members.data[i] = timed.data;
+        members.metadata[i] = timed.metadata;
+    }
+    std::vector<std::string_view> stages;
+    write_log_fence::detach(members, "vol", cold.logs(), [&](auto stage) { stages.push_back(stage); });
+    check(std::ranges::count(stages, "stripes") == 3 && stages.back() == "finish", "missing detach verification");
+    const auto io = clock->totals();
+    check(io.reads < large && io.data_read_seeks < 512, "detach read each file or index page separately");
 }
 
 // The last non-reserve zone has room for 8,192 pages. Charge all
@@ -389,6 +467,11 @@ void grouped_replay(raid_layout layout)
             };
             for (auto pos : std::span(order).first(count))
             {
+                if (pos == order[count / 2])
+                {
+                    const auto ino = fs.create("mixed").ino;
+                    fs.append(ino, byte_buffer(16_KiB, 53));
+                }
                 put(pos * page, page);
             }
             fs.sync();
@@ -460,7 +543,7 @@ void grouped_replay(raid_layout layout)
                 // whole range again before either lagging floor moves.
                 disk.rig.simulated.front()->data.before_read = [&](auto, auto) { stop.request_stop(); };
             }
-            const auto result = fs.background_step(guard, count, true, {}, stop.get_token());
+            const auto result = fs.background_step(guard, count + 4, true, {}, stop.get_token());
             disk.legs.front()->before_read = {};
             disk.rig.simulated.front()->data.before_read = {};
             disk.rig.metadata.simulated.front()->observe_write = {};
@@ -473,12 +556,12 @@ void grouped_replay(raid_layout layout)
             }
             else if (phase == 5)
             {
-                check(result.pages == count && stop.stop_requested(), "abandoned a promised LBA");
+                check(result.pages == count + 4 && stop.stop_requested(), "abandoned a promised LBA");
                 fs.sync();
             }
             else if (!result.stopped)
             {
-                check(result.pages == count && result.edits == 1, "split grouped overwrite");
+                check(result.pages == count + 4 && result.edits == 1, "split grouped overwrite");
                 for (unsigned i = 0; i < 128; ++i)
                 {
                     put(order[rng() % count] * page + rng() % 32, 33 + rng() % (page - 64));
@@ -495,8 +578,11 @@ void grouped_replay(raid_layout layout)
         }
         logged_session recovered(cold.members(), "vol", cold.logs(), mode::writable);
         check(recovered.read(2, 0, expected.size()) == expected, "lost grouped bytes on restart");
+        const auto mixed = recovered.lookup("mixed")->ino;
+        check(recovered.read(mixed, 0, 16_KiB) == byte_buffer(16_KiB, 53), "lost mixed create on restart");
         recovered.drain();
         recovered.audit();
+        check(recovered.read(mixed, 0, 16_KiB) == byte_buffer(16_KiB, 53), "lost mixed create on drain");
         check(recovered.read(2, 0, expected.size()) == expected, "lost grouped bytes on drain");
     }
 }
@@ -841,6 +927,7 @@ void logged_install_tests()
     parallel_install_reads(true);
     grouped_pressure();
     grouped_attributes();
+    grouped_files();
     held_flush();
     renewed_flush();
     held_readback();
@@ -1137,6 +1224,68 @@ void logged_delta_tests()
         const shora_fs ordinary(*array, "vol", shora_fs::mode::check);
         check(ordinary.read(2, 0, page) == byte_buffer(page, 253), "lost delta on detach");
         check(ordinary.read(2, 6 * page, page) == byte_buffer(page, 4), "lost base on detach");
+    }
+    // Enough room for another grouped ticket but not two. With
+    // no backlog the worker can still make progress one slice at a time.
+    {
+        const installation idle(disk, policy::drop_all);
+        logged_index_cache cache;
+        cache.suffix_pairs = 300000;
+        cache.files = 16;
+        std::mutex mutex;
+        logged_session fs(idle.members(), "vol", idle.logs(), mode::writable, {}, shora_fs::unix_ns, 0, cache);
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard);
+        }
+        const auto before = fs.stats();
+        unsigned slices = 0;
+        while (fs.idle_fold_due())
+        {
+            const auto result = fs.background_step(guard);
+            check(result.fold && !result.edits && ++slices < 128, "stalled idle fold");
+        }
+        check(
+            slices > 1 && before.applied == fs.stats().applied && before.visible == fs.stats().visible,
+            "idle fold moved anchors or missed slices"
+        );
+        check(fs.read(2, 0, page) == byte_buffer(page, 253), "lost an idle delta");
+        fs.audit();
+    }
+    // Writes can arrive between slices. Finish the fold before pausing.
+    {
+        const installation begun(disk, policy::drop_all);
+        logged_index_cache cache;
+        cache.suffix_pairs = 300000;
+        cache.files = 16;
+        std::mutex mutex;
+        logged_session fs(begun.members(), "vol", begun.logs(), mode::writable, {}, shora_fs::unix_ns, 0, cache);
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard);
+        }
+        check(fs.idle_fold_due() && fs.background_step(guard).fold, "missed first idle slice");
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            fs.write(2, i * page, byte_buffer(page, 91));
+        }
+        fs.sync();
+        unsigned slices = 0;
+        for (;;)
+        {
+            const bool deferred = fs.can_defer();
+            if (!fs.background_step(guard, logged_session::batch_pages, true).fold)
+            {
+                break;
+            }
+            check(!deferred && ++slices < 128, "paused an unfinished fold");
+        }
+        check(slices > 1, "missed later fold slices");
+        check(fs.read(2, 127 * page, page) == byte_buffer(page, 91), "lost a write between slices");
     }
     // The borrowed view must stay valid while a namespace or data edit
     // replaces chunks. Return the highest slots, then grow through them.

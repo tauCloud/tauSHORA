@@ -39,5 +39,16 @@ struct shora_fs::tree_claims
     std::uint64_t start = 0;
     std::vector<std::uint64_t> bits{}, ends{};
     detail::extent_ownership occupied{};
+
+    // Unbounded Format 3 check only. Proofs of adjacent live slices
+    // can overlap even though their ownership is disjoint.
+    struct interval
+    {
+        std::uint64_t lba;
+        std::uint32_t bytes, before, after;
+    };
+
+    std::vector<interval> pending{};
+    void verify(const shora_fs& fs);
 };
 } // namespace tau::shora

@@ -62,6 +62,8 @@ public:
         std::size_t prefix_pages = 2048;
         std::size_t pin_intervals = 128;
         std::size_t pinned_pages = UINT32_MAX;
+        // Once a deadline fires, also take hot neighbours due this soon.
+        std::uint64_t hot_batch_ms = 0;
     };
 
     struct request

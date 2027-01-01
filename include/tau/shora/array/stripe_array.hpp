@@ -330,6 +330,7 @@ struct stripe_read_stats
     std::uint64_t retries = 0; // zone reads redone after a racing reset or band change (6.2)
     std::uint64_t cached_bytes = 0;                          // what the stripe cache holds now
     std::uint64_t member_read_bytes = 0;                     // same requests as member_reads
+    std::uint64_t inflight_bytes = 0;                        // outstanding demand and speculative read buffers
     std::uint64_t scan_refills = 0, overlapping_refills = 0; // queued pairs, those issued during another pair
     std::array<member_repair_stats, 10> repairs{};
     std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
@@ -1257,7 +1258,7 @@ private:
     };
 
     stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
-    void audit_replicas(native_media_audit& report, bool restore);
+    void audit_replicas(native_media_audit& report, bool restore, bool compare_runs = false);
     std::vector<std::uint32_t> audit_stripes(native_media_audit& report) const;
     void audit_journal(native_media_audit& report, const journal_recovery& found) const;
     void attach(std::vector<std::shared_ptr<zoned_device>> devices, bool require_leases = false);

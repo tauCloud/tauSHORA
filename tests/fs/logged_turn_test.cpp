@@ -3,6 +3,7 @@
 #include "../support/v9.hpp"
 
 #include <future>
+#include <random>
 
 namespace tau::shora::test
 {
@@ -49,7 +50,7 @@ struct volume
             plan.pages == 12288 && plan.live_slots == plan.pages * 24 - fs.stats().free_slots,
             "wrong live slot allowance"
         );
-        const auto frames = (log_bytes / 8_MiB - 2) * 1819;
+        const auto frames = ((log_bytes - 8_KiB) / 8_MiB - 1) * 1819;
         check(
             plan.overwrites == frames && plan.recommended_pages == (plan.live_slots + 25 * frames + 23) / 24,
             "wrong overwrite arena allowance"
@@ -76,6 +77,95 @@ struct volume
         return {leg};
     }
 };
+
+void scheduling()
+{
+    for (const auto bytes : {16_GiB, 32_GiB, 64_GiB})
+    {
+        const volume disk(bytes);
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        const auto space = fs.stats();
+        check(space.free_frames == (bytes / 8_MiB - 2) * 1819, "truncated frame allowance");
+        check(fs.write_room() == space.free_slots / 25, "missed the smaller file arena");
+    }
+
+    {
+        const volume disk(32_MiB + 8_KiB);
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        check(fs.stats().free_frames == 16384 && fs.write_room() == 3ULL * 1819, "counted a partial floor twice");
+    }
+
+    cli::drive_load load;
+    load.sample(1, 0, 0, 0, 0);
+    check(load.defer(2, 64, 64, 100000, 0), "eager short install");
+    check(!load.defer(52, 64, 64, 100000, 0), "missed short idle gap");
+    load.started();
+    load.sample(60, 64_KiB, 1, 0, 0);
+    check(load.defer(61, 20000, 20000, 100000, 0), "ignored a single seek");
+    check(!load.defer(62, 20000, 20000, 1000, 0), "missed credit pressure");
+    check(!load.defer(157, 20000, 20000, 100000, 0), "held drives after reads stopped");
+    load.sample(160, 64_KiB, 1, 4_KiB, 0);
+    check(load.defer(161, 20000, 20000, 100000, 0), "ignored outstanding read");
+    load.sample(170, 64_KiB, 1, 0, 4_MiB);
+    load.sample(210, 64_KiB, 1, 0, 8_MiB);
+    check(load.defer(231, 20000, 20000, 100000, 0), "missed stream hysteresis");
+
+    // Both directions of a 40 MiB/s stream leave the drives available
+    // for an early group. Sample on either side of a command boundary.
+    for (bool writing : {false, true})
+    {
+        cli::drive_load light;
+        for (unsigned t = 25; t <= 1000; t += 8)
+        {
+            const auto count = t / 25;
+            const auto bytes = count * 1_MiB;
+            light.sample(t, writing ? 0 : bytes, writing ? 0 : 16 * count, 0, writing ? bytes : 0);
+            check(light.defer(t, 20000, 20000, 900000, 100) == (t < 125), "light stream blocked write-back");
+        }
+    }
+
+    cli::drive_load parallel;
+    for (std::uint64_t t = 1; t < 100; ++t)
+    {
+        parallel.sample(8 * t, t * 256_KiB, 4 * t, 2_MiB, 0);
+        check(parallel.defer(8 * t, 20000, 20000, 900000, 0), "mistook queued seeks for streaming");
+    }
+
+    cli::drive_load seeks;
+    seeks.sample(1, 4_KiB, 1, 0, 0);
+    check(seeks.defer(1, 20000, 20000, 100000, 100), "missed seek protection");
+    seeks.sample(40, 8_KiB, 2, 0, 0);
+    seeks.sample(180, 12_KiB, 3, 0, 0);
+    check(seeks.defer(301, 50000, 50000, 50001, 100), "early seek drain");
+    check(!seeks.defer(301, 50000, 50000, 50000, 100), "seeks consumed burst reserve");
+    seeks.started();
+    check(seeks.defer(302, 51000, 35000, 55000, 100), "no gap between groups");
+    seeks.sample(310, 16_KiB, 4, 0, 0);
+    check(seeks.defer(381, 60000, 44000, 40000, 100), "missing proportional gap");
+    check(!seeks.defer(382, 60000, 44000, 40000, 100), "gap did not shorten under pressure");
+    seeks.sample(450, 20_KiB, 5, 0, 0);
+    seeks.sample(590, 24_KiB, 6, 0, 0);
+    check(!seeks.defer(640, 61000, 30000, 55000, 100), "lost seek hysteresis");
+    check(seeks.defer(641, 61000, 30000, 61000, 100), "failed to resume seek deferral");
+
+    // Same space, different remaining times. No pacing once a
+    // whole additional turn fits, even at high occupancy.
+    std::mt19937 rng(4721); // NOLINT(bugprone-random-generator-seed) Reproducible turn lengths.
+    for (unsigned i = 0; i < 2000; ++i)
+    {
+        cli::retirement_clock clock;
+        const auto width = 512 + rng() % 15873;
+        const auto cost = 30000 + rng() % 330000;
+        const auto turn = width * cost;
+        clock.begin(0, width);
+        clock.finish(turn, width);
+        clock.begin(turn, width);
+        check(!clock.reserve(turn, 3 * width) && !clock.reserve(turn, 3 * width), "early write pacing");
+        clock.reserve(turn, width);
+        check(clock.reserve(turn, width) >= cost, "ignored measured retirement");
+        check(!clock.reserve(2 * turn, width) && !clock.reserve(2 * turn, width), "ignored elapsed service");
+    }
+}
 
 // A mounted log can need its recovery checkpoint first.
 void start(logged_session& fs, std::mutex& mutex)
@@ -247,6 +337,42 @@ void hot_backlog()
         fs.background_step(guard, fs.background_budget());
     }
     check(fs.stats().retained_bytes == before.retained_bytes, "placed a large hot set");
+}
+
+// Exercise the worker deadlines, including replay of obsolete versions.
+// The last rewrite is still recent at the first page's absolute limit.
+void hot_expiry()
+{
+    const volume disk;
+    std::mutex mutex;
+    const auto epoch = shora_fs::unix_ns();
+    auto stamp = epoch;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, [&] { return stamp; });
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    for (unsigned pass = 0; pass < 200; ++pass)
+    {
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            stamp = epoch + (pass * 9000LL + i) * 1000000;
+            fs.write(old_file, i * page, image(pass));
+        }
+        if (pass == 0)
+        {
+            continue;
+        }
+        fs.sync();
+        check(!fs.needs_service() && fs.stats().retained_bytes == 128 * page, "early hot placement");
+    }
+    stamp = epoch + 1800LL * 1000000000;
+    check(fs.needs_service() && !fs.can_defer(), "load can defer the oldest hot page");
+    for (unsigned turns = 0; fs.stats().dirty_bytes; ++turns)
+    {
+        check(turns < 32, "stalled hot cohort");
+        const auto result = fs.background_step(guard, fs.background_budget());
+        check(!result.pages || result.pages == 128, "split hot cohort");
+    }
+    check(fs.read(old_file, 127 * page, page) == image(199), "lost the last hot rewrite");
 }
 
 // A large stream behind a deep backlog may put one worker turn into
@@ -544,8 +670,10 @@ void logged_turn_tests()
     {
         return;
     }
+    scheduling();
     mixed_turn();
     hot_backlog();
+    hot_expiry();
     bounded_bypass();
     rewrite_window();
     rewrite_turn();

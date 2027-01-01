@@ -186,8 +186,14 @@ logged_session::logged_session(
     options.batch_pages = batch_pages;
     options.prefix_pages = group_pages + step_copies;
     options.batch_ms = batch_ms;
+    options.hot_batch_ms = 1000;
     options.critical_percent = 95;
-    if (s.config.segment_bytes * s.config.segments >= 8_MiB)
+    if (s.config.segment_bytes * s.config.segments >= 256_MiB)
+    {
+        options.high_percent = 90;
+        options.low_percent = 80;
+    }
+    else if (s.config.segment_bytes * s.config.segments >= 8_MiB)
     {
         options.high_percent = 50;
         options.low_percent = 35;
@@ -694,6 +700,60 @@ bool logged_session::state::low_credits() const
            || (space.free_slots < capacity_slots && space.free_slots < (step_copies + 1) * rewrite_slots);
 }
 
+std::uint64_t logged_session::write_room() const
+{
+    const auto& s = *state_;
+    s.writable();
+    const auto end = s.records.empty() ? s.writer->durable().committed.end : s.records.back().point.end;
+    auto room = s.copy_slots(end);
+    const auto segment = s.config.segment_bytes;
+    if (segment * s.config.segments >= 8_MiB)
+    {
+        // A turn returns frames immediately, but the rest of the
+        // oldest segment has to retire before any of its bytes do.
+        // Smooth this step even on rings below the frame limit floor.
+        const auto offset = s.writer->durable().floor.end % segment;
+        const auto held = (segment - std::max(page, offset)) / copy_bytes(s.config);
+        room -= std::min(room, held);
+    }
+    const auto frames = std::min(s.space.free_frames, room);
+    return std::min(
+        {frames - std::min(frames, s.copies),
+         s.space.free_slots / rewrite_slots,
+         s.space.free_pages - std::min(s.space.free_pages, s.soft_reserve)}
+    );
+}
+
+bool logged_session::can_defer() const
+{
+    const auto& s = *state_;
+    // The next installation waits for a whole fold. Once begun, no
+    // pause can help a later writer.
+    if (!s.heat->size() || s.records.empty() || s.base->fold_ || remap_pending() || read_repair_pending()
+        || !s.discarded.empty())
+    {
+        return false;
+    }
+    const auto turn = s.turn_request(background_budget(), s.low_credits());
+    const auto status = s.heat->service(turn);
+    return !turn.sweep && !status.force && status.due_ms > turn.now_ms && s.commit_wait_ms(turn.now_ms);
+}
+
+bool logged_session::idle_fold_due() const
+{
+    return state_->idle_fold_due();
+}
+
+bool logged_session::state::idle_fold_due() const
+{
+    if (!writer || busy || !records.empty() || !base->delta_slots_)
+    {
+        return false;
+    }
+    const auto& fs = *base;
+    return fs.fold_ || fs.delta_slots_ >= fs.delta_limit_ * 2 / 3 || !fs.delta_room(paged_index::max_install_changes);
+}
+
 unsigned logged_session::pressure_percent() const
 {
     state_->live();
@@ -921,6 +981,9 @@ void logged_session::audit()
     require(!s.busy, errc::resource, "write-back in progress");
     s.failed = true;
     write_log_fence::verify(*s.array);
+    // A fold replaces the allocation map along with the whole tree.
+    paged_index::scrub_cursor cursor;
+    valid(s.array->index(s.base->index_).tree->scrub_pages(cursor, SIZE_MAX));
     const shora_fs checked(
         *s.array,
         s.config.volume,
@@ -1316,17 +1379,22 @@ void logged_session::state::publish(
             result.timing.next(log_stage::pack);
         }
     }
-    // A data-only prefix can try the exact union of paths, beyond
-    // the pessimistic admission bound. All changes are still local to
-    // tx. Links of existing files are stable. No member writes or
-    // namespace switches have occurred if we need a shorter ticket.
+    // With no removals, existing links are stable. New inodes have
+    // increasing numbers above the old head. Seal those links too,
+    // so refusal is still possible before switching the namespace.
     result.timing.next(log_stage::seal);
-    const bool stable = removed.empty() && updates.empty();
+    const bool stable = removed.empty() && (updates.empty() || (guard && foreground->speculative));
     if (stable)
     {
         for (const auto& [current, item] : replacements)
         {
             tx.put_inode(item, fs.next_slot(current->info.ino), item.tree_root);
+        }
+        auto link = fs.head_;
+        for (const auto& item : std::views::values(updates))
+        {
+            tx.put_inode(item, link, item.tree_root);
+            link = item.slot;
         }
         const bool wide = array->store_.install_.file;
         if (guard && !wide && tx.changes.size() > paged_index::max_deferred_changes)
@@ -1620,9 +1688,13 @@ dirty_set::request logged_session::state::turn_request(std::size_t budget, bool 
     turn.sort_writes = false;
     turn.drain = force || pressure;
     turn.clock_uncertain = turn.now_ms < last_ms;
+    // A run of creates with cold inline data can gather a full pack
+    // on the worker. Empty files still need the namespace trigger.
+    const bool gather = request_mutex && records.front().creation && heat->size() >= batch_pages && !referenced
+                        && !bypass_pages && !index.orphans && index.pages >= paged_index::max_install_nodes;
     turn.sweep = (!heat->size() && (turn.drain || turn.clock_uncertain || turn.now_ms >= idle_ms))
                  || referenced + reference_headroom >= reference_limit()
-                 || (!records.front().ino && records.size() >= step_frames);
+                 || (!gather && !records.front().ino && records.size() >= step_frames);
     return turn;
 }
 
@@ -1672,6 +1744,13 @@ std::uint64_t logged_session::state::wait_ms(const dirty_set::request& turn, std
     return 0;
 }
 
+namespace
+{
+// One link per new file in the in-memory namespace switch. The
+// private edit still has to fit in full before any name is visible.
+constexpr std::size_t group_creates = 8192;
+} // namespace
+
 dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bool trial)
 {
     auto turn = turn_request(budget, force);
@@ -1711,11 +1790,20 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
             frames = std::min(frames, small ? small_turn_frames : inline_frames);
         }
     }
-    const bool grouping = request_mutex && trial && budget > inline_pages;
-    if (grouping)
+    const bool wide = request_mutex && trial && budget > inline_pages;
+    // The last few hundred create/write pairs need no larger ticket.
+    // Keep the ordinary frame cap and require the conservative fit.
+    const bool fresh = request_mutex && trial && records.size() > 1 && records.front().creation && records[1].appending
+                       && records[1].ino == base->next_ && !referenced && !bypass_pages && !index.orphans;
+    if (wide)
     {
         frames *= 2; // Allow an attribute frame after every page.
     }
+    else if (fresh)
+    {
+        frames = std::min(2 * frames, small_turn_frames);
+    }
+    const bool grouping = wide || fresh;
     std::size_t images = 0;
     edit_size width;
     // Allow a wider prefix of small edits to release space sooner.
@@ -1723,9 +1811,9 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     bool references_only = true;
     std::uint64_t rewrites = 0;
     bool contiguous = index.high == index.slots - capacity_slots && !index.orphans;
-    // A trial may exceed the pessimistic bound only for images
-    // of already linked files, with no namespace or clipping edits.
-    bool data_only = trial && !index.orphans;
+    // New regular files only extend the inode chain. Exclude edits
+    // which can remove existing links or clip an extent tree.
+    bool can_try = trial && !index.orphans;
     speculative = false;
     // Remember both fallback cuts during the same walk. The
     // pessimistic cut stops before the first speculative edit.
@@ -1735,12 +1823,16 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     const auto extra = turn.drain ? 0 : spare;
     std::array<std::uint64_t, step_frames> files{};
     std::size_t used = 0;
+    std::size_t creates = 0;
     const auto limit = std::max(frames, segment_frames);
     for (const auto& entry : records | std::views::take(limit))
     {
         // Also bound the namespace switch under the guard.
         ++space.selection_records;
-        if (entry.ino && entry.ino != width.previous)
+        // Only creates can introduce an inode above the old head in
+        // a groupable prefix. Its data consumes the same namespace
+        // entry. Keep the separate bound on changes to existing files.
+        if (entry.ino && entry.ino != width.previous && (!grouping || entry.ino < base->next_))
         {
             auto* const last = files.data() + used;
             auto* const pos = std::lower_bound(files.data(), last, entry.ino);
@@ -1768,14 +1860,17 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
                 break;
             }
         }
-        if (grouping && !entry.attributes && (!entry.overwrite || images + entry.previous.size() > budget))
+        if (grouping
+            && (!entry.groupable() || (entry.creation && ++creates > group_creates)
+                || images + entry.previous.size() > budget))
         {
             break;
         }
         // An attribute edit at unchanged size, such as the access time
         // of a read between writes, only changes its inode's own pair.
-        data_only &=
-            entry.ino && (entry.attributes || (entry.previous.empty() ? entry.direct_pages != 0 : !entry.slots));
+        can_try &=
+            (wide && entry.creation)
+            || (entry.ino && (entry.attributes || (entry.previous.empty() ? entry.direct_pages != 0 : !entry.slots)));
         images += entry.previous.size();
         if (through - space.applied >= (names_only || references_only ? segment_frames : frames)
             || images > std::max(step_frames * (step_copies + 1), turn.max_pages + step_copies))
@@ -1795,11 +1890,11 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         const auto high = contiguous ? index.high + width.pairs : entry.after;
         const bool fits = index.fits(index.high, high, width.pairs, contiguous);
         // A trial cannot carry copies either, so end it at the ticket.
-        if (speculative && (!data_only || pages + count > turn.max_pages))
+        if (speculative && (!can_try || pages + count > turn.max_pages))
         {
             break;
         }
-        if (!data_only && !fits)
+        if (!can_try && !fits)
         {
             if (through == space.applied)
             {
@@ -1844,7 +1939,8 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         return plan;
     };
     auto plan = select_prefix();
-    if (speculative && !plan.carry.empty() && plan.carry.size() <= plan.write.size() / 4)
+    if (speculative && (referenced || plan.cleaning) && !plan.carry.empty()
+        && plan.carry.size() <= plan.write.size() / 4)
     {
         // A few hot pages must not shrink the whole trial to its
         // conservative cut. Place them along with their neighbours,
@@ -2043,8 +2139,8 @@ namespace
 constexpr auto ordinary_pairs = paged_index::max_deferred_changes / 32 * 17;
 } // namespace
 
-// Only enlarge a copy-free trial of whole overwrite frames and
-// attribute edits at unchanged size. Count even superseded images.
+// Count even superseded images. Bound new namespace links separately
+// from the distinct file limit on the data part of the trial.
 std::size_t logged_session::state::group_budget(std::size_t budget) const
 {
     const auto ordinary = std::min(budget, inline_pages);
@@ -2063,13 +2159,11 @@ std::size_t logged_session::state::group_budget(std::size_t budget) const
         return ordinary;
     }
     std::size_t count = 0;
+    std::size_t creates = 0;
     for (const auto& entry : records | std::views::take(2 * limit))
     {
-        if (entry.attributes)
-        {
-            continue;
-        }
-        if (!entry.overwrite || count + entry.previous.size() > limit)
+        if (!entry.groupable() || (entry.creation && ++creates > group_creates)
+            || count + entry.previous.size() > limit)
         {
             break;
         }
@@ -2140,7 +2234,7 @@ logged_session::drain_result logged_session::state::drain(
             {
                 budget = std::min<std::size_t>(budget, 512);
             }
-            // Only a data prefix without copies can try the exact edit.
+            // Only a prefix with stable links and no copies can try the exact edit.
             trial = guard && budget >= batch_pages;
             const bool flush = force || (guard && low_credits());
             auto plan = select(budget, flush, trial);
@@ -2165,7 +2259,9 @@ logged_session::drain_result logged_session::state::drain(
                 plan = prepare();
             }
         }
-        if (remap || !backlog || (budget && !plan.through))
+        const bool idle_fold =
+            guard && !remap && !backlog && !force && !array->read_repair_pending() && idle_fold_due();
+        if (remap || (!idle_fold && (!backlog || (budget && !plan.through))))
         {
             if (remap || (guard && !force && array->read_repair_pending()))
             {
@@ -2214,7 +2310,7 @@ logged_session::drain_result logged_session::state::drain(
             const auto reserve = guard && request_mutex && budget > inline_pages && plan.write.size() > inline_pages
                                      ? paged_index::max_install_changes / 2
                                      : ordinary_pairs;
-            if (guard && base->delta_slots_ && (base->fold_ || !base->delta_room(reserve)))
+            if (idle_fold || (guard && base->delta_slots_ && (base->fold_ || !base->delta_room(reserve))))
             {
                 speculative = false;
                 if (request_mutex)
@@ -2929,6 +3025,7 @@ void logged_session::state::admit(
     entry.image_slots = charge.total;
     slots += charge.fresh;
     entry.metadata = metadata + (records.empty() ? 2 * index.orphans : 0);
+    entry.creation = type == op::create;
     if (data)
     {
         entry.ino = data->ino;

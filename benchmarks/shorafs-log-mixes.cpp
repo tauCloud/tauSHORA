@@ -6,6 +6,7 @@
 
 #include <ctime>
 #include <future>
+#include <numeric>
 #include <random>
 #include <thread>
 
@@ -23,7 +24,7 @@ double ms(timer::time_point start)
     return std::chrono::duration<double, std::milli>(timer::now() - start).count();
 }
 
-v9_rig seed()
+v9_rig seed(std::uint64_t bytes = size)
 {
     v9_rig rig({raid_layout::raid10, 4});
     auto array = rig.create();
@@ -32,7 +33,7 @@ v9_rig seed()
     fs.create("random");
     fs.create("append");
     const byte_buffer chunk(1_MiB);
-    for (std::uint64_t at = 0; at < size; at += chunk.size())
+    for (std::uint64_t at = 0; at < bytes; at += chunk.size())
     {
         fs.write(2, at, chunk);
     }
@@ -121,6 +122,55 @@ struct fixture
         }
     }
 };
+
+// The same dense file and scatter size as shorafs-random-writes.py.
+// Report device service and command counts separately from host time.
+void detach()
+{
+    constexpr unsigned pages = 131072;
+    fixture disk(seed(pages * page));
+    {
+        logged_session fs(disk.members, "files", disk.logs, mode::writable);
+        std::unique_lock guard(disk.mutex);
+        disk.prepare(fs, guard);
+        std::vector<unsigned> order(pages);
+        std::iota(order.begin(), order.end(), 0);
+        std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Same scatter on each build.
+        std::shuffle(order.begin(), order.end(), rng);
+        const byte_buffer image(page, 42);
+        for (unsigned i = 0; i < pages / 2; ++i)
+        {
+            fs.write(2, order[i] * page, image);
+        }
+        fs.sync();
+        while (fs.stats().visible != fs.stats().applied)
+        {
+            const auto result = fs.background_step(guard, fs.background_budget(), true);
+            check(result.edits || result.fold, "stalled scatter");
+        }
+        guard.unlock();
+        fs.drain();
+    }
+    const auto begin = disk.clock->sync();
+    auto start = begin;
+    auto before = disk.clock->totals();
+    write_log_fence::detach(
+        disk.members,
+        "files",
+        disk.logs,
+        [&](std::string_view stage)
+        {
+            const auto now = disk.clock->sync();
+            const auto io = disk.clock->totals() - before;
+            std::cout << stage << " model_ms=" << (now - start) / 1000000 << " reads=" << io.reads
+                      << " read_KiB=" << io.read_bytes / 1024 << " seeks=" << io.other_seeks + io.readback_seeks << '\n'
+                      << std::flush;
+            start = now;
+            before = disk.clock->totals();
+        }
+    );
+    std::cout << "detach model_ms=" << (start - begin) / 1000000 << '\n';
+}
 
 void measure(const v9_rig& image, std::string_view mix, std::size_t pages)
 {
@@ -372,6 +422,11 @@ void profile(const v9_rig& image, unsigned groups, bool fold)
 int main(int argc, char** argv)
 try
 {
+    if (argc > 1 && std::string_view(argv[1]) == "detach")
+    {
+        detach();
+        return 0;
+    }
     const auto image = seed();
     const auto count = argc > 2 ? static_cast<unsigned>(std::stoul(argv[2])) : 131072U;
     const std::string_view command = argc > 1 ? argv[1] : "all";

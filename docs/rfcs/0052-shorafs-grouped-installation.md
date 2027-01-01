@@ -86,11 +86,18 @@ everything. Detach still verifies both banks.
 ## Limits and shutdown
 
 Require a file arena of at least 49,152 pages. Take up to 16,384
-aligned one-page writes at unchanged EOF, counting hidden versions.
-Attribute edits at unchanged size may lie between them. Relatime logs
-one for the first read after each write, and it only changes the pair
-of its own inode.
-Keep the startup, carry, orphan, inline append burst and mixed-reference
+inline pages, counting hidden versions. Include aligned overwrites,
+appends, attribute edits at unchanged size and up to 8,192 new regular
+files. Keep the 128-file limit for changes to existing content. Charge
+a fresh inode once for its new name, including when its first page
+follows in another frame. With no removals or orphans, new inode
+numbers extend the chain above its old head.
+Seal their links in increasing order before checking the exact edit
+and switching the namespace. Stop at other namespace or range edits.
+A short prefix beginning with a create and its first inline append
+can also group fresh files under the ordinary 1,024-frame limit.
+Require the conservative index fit for that prefix.
+Keep recovery, carry, orphan, inline append burst and mixed-reference
 limits. Above 4,096 pages allow one extra page per free overwrite
 credit. Take the minimum of free frames after copies, data pages after
 reserves and free slots divided by 25. Respect the ring, zone, native

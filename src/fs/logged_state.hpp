@@ -37,7 +37,7 @@ inline std::uint64_t ring_frames(const wl::binding& config)
 
 inline std::uint64_t frame_limit(const wl::binding& config)
 {
-    return std::clamp<std::uint64_t>(ring_frames(config), 16384, 1 << 20);
+    return std::clamp<std::uint64_t>(ring_frames(config), 16384, 1 << 24);
 }
 
 // One framing block holds the inode, both edge descriptors, up to
@@ -261,7 +261,13 @@ struct logged_session::state
         std::uint64_t hole_end = 0;
         std::uint64_t before = 0, after = 0, metadata = 0;
         std::uint64_t ino = 0, mapped_pages = 0;
-        bool appending = false, overwrite = false, attributes = false;
+        bool appending = false, overwrite = false, attributes = false, creation = false;
+
+        bool groupable() const
+        {
+            return attributes || creation || overwrite || (appending && !direct_pages);
+        }
+
         std::uint64_t first = 0, direct_pages = 0;
         std::vector<band_pin> pins{};
 
@@ -378,6 +384,7 @@ struct logged_session::state
     void pin_direct(record& entry, const transaction& tx);
     void limit_frames();
     bool low_credits() const;
+    bool idle_fold_due() const;
     unsigned pressure_percent(log_credits& sample) const;
     unsigned pressure_percent() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
