@@ -1884,15 +1884,33 @@ logged_session::drain_result logged_session::state::drain(
 )
 {
     writable();
-    require(!busy, errc::resource, "write-back in progress");
-    drain_result result;
-    try
+    // Any wait for a submission yields the request mutex, and a worker
+    // can start a turn there. Only that worker may finish it. Repeat a
+    // foreground request instead of installing beside the worker.
+    const auto yield = [&]
+    {
+        if (busy || !queued.requests.empty())
+        {
+            throw retry("write-back in progress");
+        }
+    };
+    if (guard)
+    {
+        require(!busy, errc::resource, "write-back in progress");
+    }
+    else
     {
         // Explicit drain_step promises a commit even if it cannot place
         // a batch. A worker can plan against V before issuing a barrier.
+        yield();
+        sync();
+        yield();
+    }
+    drain_result result;
+    try
+    {
         if (!guard)
         {
-            sync();
             idle_ms = blocked_at = 0;
         }
         const bool backlog = space.applied != space.visible;

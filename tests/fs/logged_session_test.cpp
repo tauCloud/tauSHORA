@@ -4786,6 +4786,8 @@ void queued_stream()
         check(entered.get_future().wait_for(5s) == std::future_status::ready, "missing installer barrier");
         {
             const std::scoped_lock lock(mutex);
+            // A request needing a drained log waits for this turn.
+            fails(errc::no_space, [&] { fs.drain(); });
             // Commit an inline replacement above R before admitting
             // the queue. Its D must survive the subsequent F update.
             fs.write(2, 4_KiB, byte_buffer(4_KiB, 75));
