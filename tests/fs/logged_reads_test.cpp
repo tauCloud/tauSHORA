@@ -458,6 +458,49 @@ void cold_file_tree(fixture& disk)
     );
 }
 
+// The first direct extent of the next zone starts part way through
+// a file request. Subsequent 8 MiB extents keep that phase.
+void shifted_scan(std::size_t prefix)
+{
+    fixture disk(0, {4096, 8192, 8192, 0, 0});
+    constexpr auto size = 112_MiB;
+    std::uint64_t ino = 0;
+    {
+        auto fs = disk.open();
+        fs.write(disk.ino, 0, byte_buffer(prefix, 31));
+        fs.drain();
+        ino = fs.create("scan").ino;
+        for (auto at = 0_MiB; at < size; at += 1_MiB)
+        {
+            fs.write(ino, at, payload(at, 1_MiB));
+        }
+        fs.drain();
+        fs.close();
+    }
+    for (bool queued : {false, true})
+    {
+        auto fs = disk.open();
+        for (auto& lane : disk.lanes)
+        {
+            lane->subrange_reads = queued;
+        }
+        for (auto at = 0_MiB; at < size; at += 1_MiB)
+        {
+            check(fs.read(ino, at, 1_MiB) == payload(at, 1_MiB), "wrong shifted direct data");
+        }
+        const auto stats = fs.read_stats();
+        std::cout << "  prefix " << prefix / 1_KiB << " KiB queued " << queued << " reads " << stats.member_reads
+                  << " KiB " << stats.member_read_bytes / 1_KiB << '\n';
+        // Skip complete shards before the file and serve the unsealed tail from RAM.
+        const auto skipped = prefix % (2 * unit) >= unit ? unit : 0;
+        check(stats.member_read_bytes == size - skipped, "repeated shifted scan shard");
+        // Four 2 MiB commands per extent, with one more on average
+        // for startup and clipping. A strip-aligned start can lose
+        // the paired refills without fetching any shard twice.
+        check(stats.member_reads <= 5 * (size / 8_MiB) && (!queued || stats.scan_refills), "lost shifted scan refills");
+    }
+}
+
 // A checksum leaf covers 8 MiB. Install more than the old 64-page
 // assembly cache could hold. Keep the simulator sparse between probes.
 void installed()
@@ -958,6 +1001,10 @@ void logged_read_tests()
         relocation(false);
         relocation(true);
         metadata_gc();
+        for (auto prefix : {4_KiB, 60_KiB, 64_KiB, 68_KiB, 340_KiB})
+        {
+            shifted_scan(prefix);
+        }
         installed();
         fixture disk(256_MiB);
         scan(disk);

@@ -153,6 +153,31 @@ To distinguish placement from additional I/O on an existing file, compare
 member offsets and completion times on the same file before and after
 binding. The drive totals include metadata.
 
+## Logged streams across zones
+
+After a 68 KiB prefix the first zone ends inside a 1 MiB request.
+The following 8 MiB direct extents keep that displacement. A request
+across one of their boundaries checks 960 KiB and then 128 KiB.
+Two short probes aged the scan cursor past its one-probe gap limit.
+Consuming the last prefetched shard also forced the next request to
+fetch it again. A 64 KiB prefix broke prediction without a duplicate.
+
+For an established RAID10 scan the first short continuation no longer
+takes a separate predictor turn. Keep the last prefetched shard of a
+split suffix for the overlapping checksum interval. At a zone start
+the demand can supply that shard. Both use the existing stripe cache.
+
+The [logged FIFO model](../benchmarks/shorafs-log-stream.cpp) uses
+[250 MiB/s members](../benchmarks/log-timing.hpp), a single log leg,
+16 outstanding 1 MiB requests and synchronous refills. On 32 GiB
+after the small-file prelude, 64 KiB data reads fell from 7,040 to 2,
+repeated shards from 3,504 to zero and modeled reads rose from 446
+to 851 MiB/s. Writes stayed at 465 MiB/s with a 266 ms maximum.
+Leaving 32 MiB of inline overwrites at the same starting pointer
+gave 460 MiB/s and a 342 ms maximum at file MiB 35, including 104 ms
+of commit and 238 ms of installation. The model excludes host
+scheduling and device firmware stalls.
+
 ## Replay results
 
 Before and after the change, at default budgets on 512 MiB. Rates
@@ -215,6 +240,15 @@ the current logged read probe against the headers and library from
 ```sh
 xmake -P . -j 3 shora_fs_read_sequence
 xmake -P . -j 3 shora_fs_logged_reads
+xmake -P . -j 3 shora_fs_log_stream
+for kib in 0 4 60 64 68; do
+    "$bin/shora_fs_log_stream" 32768 --offset "$kib"
+done
+"$bin/shora_fs_log_stream" 32768 --prelude 0
+"$bin/shora_fs_log_stream" 32768 --prelude 32
+"$bin/shora_fs_log_stream" 32768 --pending 68
+python3 tests/integration/shorafs-log-offsets.py "$bin" --mib 1536 --installed
+python3 tests/integration/shorafs-log-offsets.py "$bin" --mounted --mib 32768
 "$bin/shora_fs_logged_reads" --rotation
 "$bin/shora_fs_logged_reads" --placement
 "$bin/shora_fs_read_sequence"
@@ -239,5 +273,13 @@ after `raid10+` gives the prefix in KiB. `segments` counts native zone
 reads, `prefetched` counts shards and `repeated_kib` counts repeated
 shards by offset across both copies. The long probe uses 32 GiB.
 
-The Python checks use disposable file members and require FUSE.
-Add `--dispatch` for libfuse over pipes with `shorafs_dispatch`.
+The FIFO probe takes a prefix in KiB with `--offset`. Use `--pending`
+to leave a synced 4 KiB overwrite there. With `--prelude` the argument
+is the MiB of inline overwrites to leave in the log after draining
+the small files. Check `written_KiB` and `dirty` before the stream.
+
+The Python checks use disposable file members. For `shorafs-reads.py`
+add `--dispatch` for libfuse over pipes with `shorafs_dispatch`.
+The offset check uses pipes by default. Use `--mounted` for fio on
+FUSE and `--installed` to drain and reopen between phases. Select
+one prefix in KiB with `--prefix`, or `--prefix -1` for small files.

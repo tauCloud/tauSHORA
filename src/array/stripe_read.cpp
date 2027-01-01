@@ -425,6 +425,17 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         split_scan = true;
         return {};
     }
+    // An extent boundary can split the next demand into two shorter
+    // proof ranges. Leave a gap in the scan history for that request
+    // instead of aging out the cursor with two independent probes.
+    if (mirrored && length < max_io && length > 64_KiB
+        && std::ranges::any_of(
+            streams,
+            [&](const stream& t) { return t.step == max_io && t.used == tick && t.run >= 3 && t.issued == start; }
+        ))
+    {
+        return {};
+    }
     if (scan && last != UINT64_MAX)
     {
         split_scan = false;
@@ -1272,9 +1283,13 @@ void stripe_array::read_sealed(
     // Without such suffixes a retained edge would only displace refills.
     // A request clipped at the sealed end can also arrive before
     // a refill from the preceding request covers that last fragment.
-    const bool scan = options_.retain_single_shards && config.layout == raid_layout::raid10 && !out.empty()
-                      && (out.size() == max_io || end == stripe_count(zone) * stripe_size);
+    const bool mirrored = options_.retain_single_shards && config.layout == raid_layout::raid10;
+    const bool scan = mirrored && !out.empty() && (out.size() == max_io || end == stripe_count(zone) * stripe_size);
     const auto shared = [&](std::size_t at) { return scan && (out.size() < max_io || (!at && reads.split_scan)); };
+    // An extent split can leave a multi-shard suffix. Keep its last
+    // prefetched shard for the next checksum interval. Admit a new
+    // one only at a zone start, where read-ahead cannot reach it.
+    const bool fragment = mirrored && out.size() > 64_KiB && out.size() < max_io && reads.split_scan;
     const auto piece = std::max<std::size_t>(1, member_transfer / unit_);
 
     // The shards to read: their demanded part [within, within + length) goes to out at `at`.
@@ -1363,7 +1378,8 @@ void stripe_array::read_sealed(
                 continue;
             }
             const auto part = out.subspan(begin - offset, stop - begin);
-            if (caching && reads.lookup(key, crc, begin - logical, part, retain || shared(begin - offset)))
+            const bool keep = retain || shared(begin - offset) || (fragment && stop == end);
+            if (caching && reads.lookup(key, crc, begin - logical, part, keep))
             {
                 ++reads.hits;
                 continue;
@@ -1510,7 +1526,8 @@ void stripe_array::read_sealed(
             );
             // Partial shards and read-ahead are kept: a later read needs the rest (verified, so any read with
             // this snapshot's generation, band and CRC may use them).
-            if (caching && (w.length < unit_ || retain || shared(w.at)))
+            const bool edge = fragment && !offset && w.at + w.length == out.size();
+            if (caching && (w.length < unit_ || retain || shared(w.at) || edge))
             {
                 // Keep short hinted reads on the ordinary partial-demand
                 // LRU. A one-use prefetch could evict the shard when the

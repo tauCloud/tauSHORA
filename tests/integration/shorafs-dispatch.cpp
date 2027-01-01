@@ -149,6 +149,27 @@ void delay_barrier()
 }
 
 const char* const trace_leg = std::getenv("SHORAFS_TRACE_LEG");
+const bool transfers = std::getenv("SHORAFS_TRACE_TRANSFERS") != nullptr;
+
+void trace_transfer(int fd, char op, std::size_t size, off_t offset)
+{
+    struct stat file{};
+    if (transfers && !::fstat(fd, &file))
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+        std::fprintf(
+            stderr,
+            "transfer %lld %llu %c %lld %zu\n",
+            static_cast<long long>(ns),
+            static_cast<unsigned long long>(file.st_ino),
+            op,
+            static_cast<long long>(offset),
+            size
+        );
+    }
+}
+
 const bool costs = std::getenv("SHORAFS_DISPATCH_COST") != nullptr;
 thread_local unsigned long long packet = 0;
 const auto leg = []() noexcept
@@ -251,6 +272,7 @@ bool wait_for_driver(int fd, const char* variable)
 
 ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
 {
+    trace_transfer(fd, 'W', size, offset);
     if (costs && trace_leg && on_leg(fd))
     {
         constexpr auto first = tau::shora::file_device::data_offset + 2 * tau::shora::write_log::block_bytes;
@@ -273,6 +295,7 @@ ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int fla
 
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {
+    trace_transfer(fd, 'R', size, offset);
     if (costs && trace_leg)
     {
         tau::shora::cli::trace_wait(on_leg(fd) ? "log_read" : "drive_read");
