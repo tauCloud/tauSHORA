@@ -2964,7 +2964,10 @@ void batch_triggers()
     // The internal removal starts a new group just like a named removal.
     const auto ino = fs.create("held").ino;
     fs.unlink("held", session::root, true);
+    // The hook below takes these locks in the other order.
+    guard.unlock();
     fs.drain();
+    guard.lock();
     stamp += 60'000'000'000;
     fs.reclaim(ino);
     check(!fs.stat(ino) && fs.service_delay_ms() == 10, "reclaim started an expired group");
