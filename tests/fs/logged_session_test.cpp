@@ -455,6 +455,114 @@ void fails(errc expected, F call)
     }
 }
 
+// One sector-aligned frame contains two unaligned images. Neither
+// earlier RAM bytes nor an older HDD mapping can satisfy a cache miss.
+void image_refill()
+{
+    const images disk(true, 1_MiB, 256, {raid_layout::mirror, 2}, 4096, 256);
+    const auto& source = disk.logs[0];
+    const auto media = std::make_shared<v9_media>(source->identity(), source->size());
+    media->overwrite(0, source->read(0, 8192));
+    const auto log = std::make_shared<v9_device>(media, disk.rig.metadata.scheduler);
+    const wl::devices logs{log, disk.logs[1]};
+    const byte_buffer first(4_KiB, 21);
+    const byte_buffer second(4_KiB, 22);
+    constexpr auto damage = 12_KiB + 2048;
+    {
+        session fs(disk.members(), "vol", logs, mode::writable);
+        auto both = first;
+        both.insert(both.end(), second.begin(), second.end());
+        fs.write(2, 0, both);
+        fs.sync();
+        for (unsigned i = 2; i < 70; ++i)
+        {
+            fs.write(2, i * 4_KiB, byte_buffer(4_KiB, 33));
+        }
+        const auto before = log->reads;
+        check(fs.read(2, 2 * 4_KiB, 4_KiB) == byte_buffer(4_KiB, 33) && log->reads == before, "read pending media");
+        media->corrupt(damage);
+        check(fs.read(2, 0, 4_KiB) == first && log->reads == before + 1, "did not retry bad image on mirror");
+        media->corrupt(damage);
+        log->fail_reads = true;
+        check(fs.read(2, 4_KiB, 4_KiB) == second, "did not retry unreadable log");
+        log->fail_reads = false;
+        fs.sync();
+    }
+    {
+        session fs(disk.members(), "vol", logs, mode::writable);
+        const auto before = log->reads;
+        for (unsigned i = 2; i < 69; ++i)
+        {
+            check(fs.read(2, i * 4_KiB, 1) == byte_buffer{33}, "wrong replay refill");
+            check(fs.read(2, 0, 4_KiB) == first, "lost hot image");
+        }
+        check(log->reads == before + 68, "did not retain recently read page");
+        fs.write(2, 4_KiB + 77, byte_buffer{46});
+        fs.sync();
+    }
+    {
+        session fs(disk.members(), "vol", logs, mode::writable);
+        auto partial = second;
+        partial[77] = 46;
+        check(fs.read(2, 4_KiB, 4_KiB) == partial, "lost partial update on evicted page");
+        // The partial replay checked the second page. The first is cold.
+        media->corrupt(damage);
+        auto bad = disk.logs[1]->read(12_KiB, 4_KiB);
+        bad[2048] ^= 1;
+        disk.logs[1]->write_fua(12_KiB, bad);
+        fails(errc::io, [&] { fs.read(2, 0, 1); });
+        fails(errc::io, [&] { fs.sync(); });
+        media->corrupt(damage);
+        bad[2048] ^= 1;
+        disk.logs[1]->write_fua(12_KiB, bad);
+    }
+    {
+        const session fs(disk.members(), "vol", {nullptr, logs[1]}, mode::read_only, logs[0]->size());
+        check(fs.read(2, 0, 4_KiB) == first, "could not refill from known survivor");
+    }
+}
+
+// Drop the whole image cache before splitting a multi-page frame.
+// The first log read must gather all fifteen forward copies together.
+void cold_split()
+{
+    const images disk(false, 1_MiB, 256, {raid_layout::mirror, 2}, 4096, 256);
+    const auto& source = disk.logs[0];
+    const auto media = std::make_shared<v9_media>(source->identity(), source->size());
+    media->overwrite(0, source->read(0, 8192));
+    const auto log = std::make_shared<v9_device>(media, disk.rig.metadata.scheduler);
+    const wl::devices logs{log, nullptr};
+    byte_buffer data(64_KiB);
+    for (std::size_t i = 0; i < data.size(); ++i)
+    {
+        data[i] = static_cast<std::uint8_t>(1 + i / 4_KiB);
+    }
+    {
+        session fs(disk.members(), "vol", logs, mode::writable);
+        fs.write(2, 0, data);
+        fs.sync();
+    }
+    {
+        session fs(disk.members(), "vol", logs, mode::writable);
+        std::size_t first = 0;
+        log->before_read = [&](auto, auto length)
+        {
+            if (!first)
+            {
+                first = length;
+            }
+        };
+        const auto step = fs.drain_step(1, true);
+        log->before_read = {};
+        check(step.pages == 1 && step.carried == 15 && first >= 60_KiB, "unbatched cold split");
+        check(fs.read(2, 0, data.size()) == data, "bad split across installed and carried pages");
+    }
+    {
+        const session fs(disk.members(), "vol", logs, mode::writable);
+        check(fs.read(2, 0, data.size()) == data, "lost carried pages after restart");
+    }
+}
+
 void refusals()
 {
     {
@@ -3017,6 +3125,7 @@ void backlog_step()
     media->overwrite(0, source->read(0, 8192));
     const auto log = std::make_shared<v9_device>(media, disk.rig.metadata.scheduler);
     const wl::devices logs{log, nullptr};
+    std::uint64_t last = 0;
     {
         session fs(disk.members(), "vol", logs, mode::writable);
         for (unsigned i = 0; i < 16384; ++i)
@@ -3024,7 +3133,22 @@ void backlog_step()
             fs.write(2, 0, byte_buffer(4096, static_cast<std::uint8_t>(i)));
         }
         fails(errc::no_space, [&] { fs.set_attributes(2, {}); });
-        fs.sync(); // Exclude readback of the final group from the step.
+        fs.sync();
+        last = 2 * wl::block_bytes + fs.stats().occupied_bytes - 4096;
+        media->corrupt(last);
+    }
+    // Fail the last batch of the parallel scan with one torn head.
+    // A valid prefix must not authorize head repair or a shorter replay.
+    media->corrupt(0);
+    const auto writes = log->write_bytes;
+    fails(errc::corrupt, [&] { session(disk.members(), "vol", logs, mode::writable); });
+    check(log->write_bytes == writes, "repaired head before checking last image");
+    media->corrupt(0);
+    media->corrupt(last);
+    {
+        const auto reads = log->reads;
+        session fs(disk.members(), "vol", logs, mode::writable);
+        check(log->reads - reads < 48, "small reads during replay");
         const auto before = log->read_bytes;
         const auto events = disk.rig.metadata.scheduler->events;
         const auto start = std::chrono::steady_clock::now();
@@ -5538,6 +5662,8 @@ void logged_session_tests()
     suffix_holes();
     exchange_cycles();
     mounted_operations();
+    image_refill();
+    cold_split();
     refusals();
     degraded_copy();
     data_credits();

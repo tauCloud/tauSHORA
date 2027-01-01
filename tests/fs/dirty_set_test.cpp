@@ -54,6 +54,35 @@ void versions()
     check(repeated.find(a, 70000)->rewrites == 4999, "decay after one half-life");
 }
 
+void replay_order()
+{
+    dirty_set online(128);
+    dirty_set replay(128);
+    replay.begin_replay();
+    for (auto* set : {&online, &replay})
+    {
+        set->restore({a, 3, 1, 10, 15, 3, true});
+        for (unsigned i = 0; i < 256; ++i)
+        {
+            set->write({3, (i * 43 % 113) * unit}, 4 + i, 19 + i);
+        }
+        check(set->erase(c, 230) && set->carry(a, 3, 260), "replay ordered erase and copy");
+        set->write(b, 261, 280);
+    }
+    check(replay.size() == online.size() && replay.find(a, 280) == online.find(a, 280), "replay versions");
+    replay.finish_replay();
+    check(replay.counts(3) == online.counts(3) && replay.hot_pages() == online.hot_pages(), "replay summaries");
+    for (auto* set : {&online, &replay})
+    {
+        set->pin(b);
+        set->write(c, 262, 281);
+    }
+    const dirty_set::request turn{.through = 262, .now_ms = 500, .drain = true};
+    const auto expected = online.select(turn);
+    const auto actual = replay.select(turn);
+    check(actual.write == expected.write && actual.carry == expected.carry, "replay placement");
+}
+
 void ranges()
 {
     dirty_set set(4, {.pin_intervals = 2, .pinned_pages = 2});
@@ -386,6 +415,7 @@ void randomized()
 void shorafs_dirty_set_tests()
 {
     versions();
+    replay_order();
     ranges();
     placement();
     sweeps();

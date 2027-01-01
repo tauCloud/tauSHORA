@@ -751,26 +751,92 @@ and exclude time acquiring it and time unlocked.
 
 ### Memory at the frame limit
 
-For a writable 4 GiB log, assume one new, distinct 4 KiB page per
-frame in one file, enough filesystem slots and append space, and no
-installation in progress. The frame limit discounts one of 511
-segments. Mirrored legs share the same in-memory view.
+The session keeps uncommitted images and caches recent images up to
+64 MiB (one eighth of the ring on smaller logs). The pending group can
+exceed that target on small rings. Each dirty page names an absolute
+log position and a CRC32C. A turn reads the frozen prefix in log order.
+It gathers forward copies before the cut, joining nearby reads within
+a segment up to 2 MiB.
 
-| Log block | Frames | Page images | Estimated log heap |
-|---:|---:|---:|---:|
-| 4096 B | 521,730 | 1.99 GiB | 2.28 GiB |
-| 512 B | 927,690 | 3.54 GiB | 4.06 GiB |
+Run `python3 tests/integration/shorafs-log-restart.py "$bin" --dense`
+with `shora_test_logged_session`, `shorafs_dispatch`, `shorafs` and
+`shora` built. Add `--mounted` for FUSE. Allow 70 GiB for regular files.
+The helper installs 32 GiB on RAID10 with a 64 KiB strip, then fills one
+4 GiB log with installation stopped. At 512 B alignment, 927,690 random
+4 KiB overwrites left 878,154 distinct dirty pages. The default test
+starts with a sparse file instead.
 
-On x86-64, `shora_fs_log_scale overwrites 32000` freed 147,185,392
-heap bytes on close above the empty session, about 4,600 bytes per
-page including frame records and the writer index. Add 96 bytes per
-dirty-set node reserved at open. Peak daemon RSS also depends on the
-base filesystem, caches, pending group and installer scratch.
+Live MiB after writable replay on x86-64 with glibc. Tear down each
+structure separately and measure the change in allocated heap and
+mapped bytes with `mallinfo2`. Reduce each index cache to one page.
+The last row includes the array, session and allocator residue.
 
-The session keeps the latest inline image for each dirty file offset.
-Overwriting it drops the old image. Frames above the floor still need
-anchors and replay bookkeeping. Direct references carry no inline
-image for whole pages. Repeated overwrites can use much less RAM.
+| Allocation | c6397cc | With image cache |
+|---|---:|---:|
+| Dirty page images | 3,443.7 | 0 |
+| File offset map | 120.6 | 120.6 |
+| Session records and predecessors | 219.4 | 219.4 |
+| Writer anchors and segment digests | 75.6 | 75.6 |
+| Dirty-set reservation | 84.9 | 84.9 |
+| File index, 1,565 pages | 5.7 | 5.7 |
+| Native checksums, 4,162 pages | 15.1 | 15.1 |
+| Other | 10.8 | 10.8 |
+
+The offset map used 144 bytes per dirty page. Session records and
+writer entries used 248 and 85.5 bytes per frame respectively.
+Full-page replay leaves the image cache cold. A separate sparse fill
+used 65.3 MiB for the populated cache including list nodes. These runs
+did not fill the 131,072-page file index cache.
+
+After one turn, 926,695 frames remained. The largest input buffer grew
+from 256 KiB to 8 MiB. Up to three segments can be live during replay,
+including read-ahead. The temporary hash table used 51.2 MiB and sorting
+877,258 live keys used another 20.1 MiB. Both are freed before serving
+requests.
+
+### Full log restart
+
+On the same dense files, kill the four-worker packet daemon and time a
+new process through its first stats reply. On repeated opens, restart
+took 13.86 s at c6397cc and 6.73 s with the image cache. Peak RSS
+through the sample reads fell from 3,987 to 619 MiB. The backlog stayed
+at 3,596,918,784 bytes. Times varied on the shared host. One new dense
+open took 10.27 s. The sparse test took 11.28 s after SIGKILL under load.
+
+Instrumented writable opens of the helper, seconds. The first column
+uses 256 KiB windows and short tails. The second reads ahead one segment
+on regular files and verifies item checksums in parallel. Only exposed
+waits count towards the total. Each open scanned the log once.
+
+| Phase | c6397cc | With image cache |
+|---|---:|---:|
+| Open array and base indexes | 0.11 | 0.06 |
+| Log reads including buffering | 3.21 | 0.09 |
+| Page CRC32C and chain SHA-256 | 1.20 | 0.002 |
+| Other scan work including framing and writer index | 0.55 | 0.59 |
+| Transaction decode | 0.15 | 0.23 |
+| Second page CRC32C | 0.21 | 0 |
+| Dirty statistics | 4.17 | 0.93 |
+| Sort and build dirty index | 0 | 0.68 |
+| Remaining replay including page map and records | 5.58 | 2.67 |
+| Other open work including barriers | 0.01 | 0.81 |
+| Total | 15.21 | 6.06 |
+
+The log reader requested 4,278,203,904 bytes in both runs. Other file
+reads totalled 39.5 MiB. Log range reads fell from 31,625 to 514.
+The new read workers spent 2.08 s and item verification took 1.41 s
+including 0.43 s on page CRCs and 0.81 s on SHA-256. Replay retains
+the verified CRC. No head repair can precede successful validation
+of the final batch on every leg.
+
+With the same benchmark arena on both builds, `shora_fs_log_stalls
+model 4096 32768` took 3,982 model ms for 14 turns on each.
+`shora_fs_log_stream 256 --model 8192 --rewrite` reported 217.394 µs
+for the inline sync on both. For `full 4096 4800`, pause both drivers
+after setup and time their requests back to back. Throughput went
+from 2,097 to 2,092 IOPS and retirement from 3,406 to 3,418 pages/s.
+Separate runs gave 1,950–2,150 and 1,422–1,524 IOPS respectively.
+The threaded results do not rule out a slowdown.
 
 ### Pending files
 

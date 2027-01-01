@@ -29,7 +29,9 @@ v9_rig dense_file(std::uint64_t& arena, bool trace)
         auto array = rig.create();
         array->create_volume("files", 130);
         arena = array->metadata_bytes();
-        shora_fs fs(*array, "files", shora_fs::mode::format, trace ? 393216 : 655360, 3);
+        // At 512-byte alignment a 4 GiB log can reserve 25 slots for
+        // each of 927,690 scattered overwrites before any installation.
+        shora_fs fs(*array, "files", shora_fs::mode::format, trace ? 393216 : 1048576, 3);
         fs.create("random");
         for (std::uint64_t at = 0; at < size; at += chunk.size())
         {

@@ -2,7 +2,78 @@
 #include <tau/shora/fs/logged_session.hpp>
 #include "../support/harness.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <iostream>
+#include <map>
+#include <random>
+
+namespace
+{
+using namespace tau::shora;
+
+void restart(const std::vector<std::string>& paths, std::string_view phase)
+{
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    const auto members = open_zoned_files(paths, true, true);
+    const write_log::devices logs{file_device::open("write-log-0", true)};
+    logged_session fs(members, "files", logs, logged_session::mode::writable);
+    const auto elapsed = std::chrono::duration<double>(clock::now() - start).count();
+    constexpr auto size = 32_GiB;
+    if (phase == "dense" || phase == "sparse")
+    {
+        const auto ino = fs.create("file").ino;
+        if (phase == "dense")
+        {
+            const byte_buffer data(1_MiB, 17);
+            for (std::size_t i = 0; i < size / data.size(); ++i)
+            {
+                fs.append(ino, data);
+                if ((i + 1) % 512 == 0)
+                {
+                    fs.drain();
+                    std::cout << i + 1 << " MiB\n" << std::flush;
+                }
+            }
+        }
+        else
+        {
+            fs.truncate(ino, size);
+            fs.drain();
+        }
+        fs.close();
+        return;
+    }
+    if (phase == "fill")
+    {
+        const auto ino = fs.lookup("file").value().ino;
+        std::mt19937 rng(4701); // NOLINT(bugprone-random-generator-seed): repeat the same trace
+        byte_buffer data(4_KiB);
+        const auto count = fs.stats().free_frames;
+        std::map<std::uint64_t, unsigned> samples;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto offset = rng() % (size / data.size()) * data.size();
+            std::ranges::fill(data, static_cast<std::uint8_t>(1 + i % 251));
+            fs.write(ino, offset, data);
+            if (i % 65536 == 0 || i + 1 == count || samples.contains(offset))
+            {
+                samples[offset] = data.front();
+            }
+        }
+        fs.sync();
+        test::check(!fs.stats().free_frames && fs.stats().dirty_bytes > 3_GiB, "short write log");
+        for (const auto& [at, byte] : samples)
+        {
+            std::cout << "sample " << at << ' ' << byte << '\n';
+        }
+    }
+    const auto stats = fs.stats();
+    std::cout << "open " << elapsed << " frames " << stats.visible - stats.applied << " dirty " << stats.dirty_bytes
+              << " occupied " << stats.occupied_bytes << '\n';
+}
+} // namespace
 
 int main(int argc, char** argv)
 {
@@ -14,6 +85,11 @@ int main(int argc, char** argv)
         const std::string_view phase(argv[1]);
         const std::vector<std::string> paths{"a", "b", "c", "d"};
         using mode = logged_session::mode;
+        if (phase == "dense" || phase == "sparse" || phase == "fill" || phase == "open")
+        {
+            restart(paths, phase);
+            return 0;
+        }
         if (phase == "dirty")
         {
             const auto members = open_zoned_files(paths, true);

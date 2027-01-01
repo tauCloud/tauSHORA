@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <future>
 
 namespace tau::shora::write_log::format_v2
 {
@@ -271,9 +272,10 @@ std::vector<item> read_items(bytes body, const frame_fields& fields, const ancho
             value.offset = page.u64();
             value.user_lsn = page.u64();
             value.dirty_since = page.u64();
-            auto sum = page.u32();
+            value.checksum = page.u32();
             value.bytes = payload.subspan(page.pos);
-            require(crc32c(value.bytes) == sum, errc::corrupt, "log page checksum");
+            value.position = point.end - fields.length + header_bytes + d.pos - value.bytes.size();
+            require(crc32c(value.bytes) == value.checksum, errc::corrupt, "log page checksum");
             put(headers, body.subspan(start, 8 + page.pos));
         }
         else
@@ -309,38 +311,108 @@ frame_fields parse_header(const binding& config, const anchor& previous, std::ui
     return fields;
 }
 
-// Read ahead within the protected part of one segment. Finish a
-// straddling frame or PAD without rereading its checked header.
-// Item views expire before the next refill.
+// Frame boundaries, predecessor links, padding and anchors are checked
+// in order. For a long scan, overlap the item CRCs and SHA-256 of one
+// segment with reads and replay on the caller. A worker owns its bytes
+// and never accesses a device, visitor or writer. A separate read
+// may overlap the visitor only on devices supporting concurrent reads.
+struct checked_frame
+{
+    anchor point;
+    frame_fields fields;
+    bytes data;
+    std::vector<item> items{};
+
+    void check()
+    {
+        items = read_items(data.subspan(header_bytes, fields.payload), fields, point, data.first(header_bytes));
+    }
+};
+
+struct segment
+{
+    byte_buffer data{};
+    std::vector<checked_frame> frames{};
+
+    void check()
+    {
+        for (auto& frame : frames)
+        {
+            frame.check();
+        }
+    }
+};
+
 struct segment_reader
 {
     const binding& config;
     const storage_device& device;
-    std::uint64_t end;
-    byte_buffer data{};
+    std::uint64_t end, applied;
+    const visitor& visit;
+    bool parallel;
+    segment current{};
     bytes remaining{};
+    std::future<segment> pending{};
+    std::future<byte_buffer> ahead{};
+
+    void deliver(const checked_frame& frame) const
+    {
+        if (visit && frame.point.lsn > applied)
+        {
+            visit(frame.point, frame.fields.type, frame.items);
+        }
+    }
+
+    void collect(std::future<segment> job) const
+    {
+        if (job.valid())
+        {
+            const auto verified = job.get();
+            for (const auto& frame : verified.frames)
+            {
+                deliver(frame);
+            }
+        }
+    }
+
+    void submit()
+    {
+        if (!current.frames.empty())
+        {
+            auto older = std::move(pending);
+            pending = std::async(
+                std::launch::async,
+                [batch = std::exchange(current, {})]() mutable
+                {
+                    batch.check();
+                    return std::move(batch);
+                }
+            );
+            collect(std::move(older));
+        }
+    }
+
+    byte_buffer read(std::uint64_t position) const
+    {
+        const auto left = config.segment_bytes - position % config.segment_bytes;
+        return read_exact(device, physical(config, position), std::min(left, end - position));
+    }
 
     bytes peek(std::uint64_t position, std::size_t length)
     {
         require(length <= end - position, errc::corrupt, "log frame exceeds head");
-        if (remaining.size() < length)
+        if (remaining.empty())
         {
-            const auto left = config.segment_bytes - position % config.segment_bytes;
-            require(length <= left, errc::corrupt, "log frame exceeds segment");
-            if (remaining.empty())
+            submit();
+            current.data = ahead.valid() ? ahead.get() : read(position);
+            remaining = current.data;
+            const auto next = position + remaining.size();
+            if (parallel && next < end && device.concurrent_reads())
             {
-                const auto window = std::min<std::uint64_t>(std::max<std::size_t>(256_KiB, length), end - position);
-                data = read_exact(device, physical(config, position), std::min(left, window));
+                ahead = std::async(std::launch::async, [this, next] { return read(next); });
             }
-            else
-            {
-                const auto offset = physical(config, position) + remaining.size();
-                const auto tail = read_exact(device, offset, length - remaining.size());
-                data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(data.size() - remaining.size()));
-                data.insert(data.end(), tail.begin(), tail.end());
-            }
-            remaining = data;
         }
+        require(length <= remaining.size(), errc::corrupt, "log frame exceeds segment");
         return remaining.first(length);
     }
 
@@ -348,9 +420,22 @@ struct segment_reader
     {
         remaining = remaining.subspan(length);
     }
+
+    void verify(checked_frame frame)
+    {
+        if (parallel)
+        {
+            current.frames.push_back(std::move(frame));
+        }
+        else
+        {
+            frame.check();
+            deliver(frame);
+        }
+    }
 };
 
-anchor read_frame(segment_reader& input, const anchor& previous, digest& header_hash, const visitor& visit)
+anchor read_frame(segment_reader& input, const anchor& previous, digest& header_hash)
 {
     const auto& config = input.config;
     auto position = previous.end;
@@ -381,7 +466,6 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
     const auto frame = input.peek(position, fields.length);
     input.consume(fields.length);
     position += fields.length;
-    auto body = frame.subspan(header_bytes, fields.payload);
     auto gap =
         frame.subspan(header_bytes + fields.payload, fields.length - trailer_bytes - header_bytes - fields.payload);
     static constexpr std::array<std::uint8_t, block_bytes> zeros{};
@@ -393,14 +477,10 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
         "invalid log body or trailer"
     );
     anchor point{previous.lsn + 1, position, read_digest(trailer)};
-    auto items = read_items(body, fields, point, frame.first(header_bytes));
+    input.verify({point, fields, frame});
     if (position % config.segment_bytes == 0)
     {
         header_hash = {};
-    }
-    if (visit)
-    {
-        visit(point, fields.type, items);
     }
     return point;
 }
@@ -484,6 +564,13 @@ byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::
 std::uint64_t frame_end(const binding& config, std::uint64_t previous, std::span<const item> items)
 {
     return measure(config, previous, items).end;
+}
+
+std::uint64_t first_page(const binding& config, std::uint64_t end, std::span<const item> items)
+{
+    const auto metadata = 8 + items.front().bytes.size();
+    const auto payload = metadata + (items.size() - 1) * page_stride;
+    return end - frame_size(config, payload) + header_bytes + metadata + (page_stride - block_bytes);
 }
 
 anchor encode(
@@ -628,8 +715,9 @@ void scan(
         require(intact(header) && sha256({header}) == header_hash, errc::corrupt, "wrong log floor segment");
     }
 
-    segment_reader input{config, device, selected.committed.end};
-    const visitor skip;
+    const auto end = selected.committed.end;
+    const bool parallel = end - point.end >= 32_MiB && config.segment_bytes >= 1_MiB;
+    segment_reader input{config, device, end, points.applied.lsn, visit, parallel};
     for (;;)
     {
         // Check anchors at the point reached by parsing, never by seeking
@@ -652,9 +740,11 @@ void scan(
         if (point.lsn == selected.committed.lsn)
         {
             require(point == selected.committed, errc::corrupt, "log does not reach committed head");
+            input.submit();
+            input.collect(std::move(input.pending));
             return;
         }
-        point = read_frame(input, point, header_hash, point.lsn >= points.applied.lsn ? visit : skip);
+        point = read_frame(input, point, header_hash);
     }
 }
 } // namespace tau::shora::write_log::format_v2

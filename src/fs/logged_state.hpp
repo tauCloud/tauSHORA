@@ -7,8 +7,10 @@
 #include <bit>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <numeric>
 #include <ranges>
+#include <variant>
 
 namespace tau::shora
 {
@@ -96,15 +98,53 @@ using namespace logged_detail;
 
 struct logged_session::state
 {
+    // A slot stays allocated for the session. Reuse changes its absolute
+    // log position, so stale hints miss even across a ring wrap. A group
+    // joins the LRU in one splice only after commit on all legs.
+    struct image
+    {
+        std::uint64_t position = 0;
+        byte_buffer bytes{};
+    };
+
+    using slots = std::list<image>;
+    mutable slots images;
+    slots pending;
+    std::size_t image_limit = 0;
+
+    struct location
+    {
+        std::uint64_t position;
+        mutable std::optional<slots::iterator> slot{};
+
+        bool resident() const
+        {
+            return slot && (*slot)->position == position;
+        }
+
+        slots::iterator current() const
+        {
+            valid(resident());
+            return require_value(slot, errc::corrupt, "missing logged page");
+        }
+    };
+
     struct dirty
     {
-        byte_buffer bytes;
+        // The independent installer owns its small replay batch outright.
+        std::variant<byte_buffer, location> data;
         std::uint32_t crc;
         std::uint64_t since, lsn, user_lsn;
         std::uint64_t length = page;
         unsigned slots = new_slots;
         std::shared_ptr<const shora_fs::extent> direct{};
     };
+
+    void prepare_images(std::size_t count) const;
+    void commit_images();
+    const byte_buffer& load(const dirty& value) const;
+    void fetch(std::span<const dirty* const> batch) const;
+    void prefetch(const dirty_set::pack& plan) const;
 
     struct inode
     {

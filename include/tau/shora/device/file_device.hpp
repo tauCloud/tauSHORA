@@ -30,6 +30,12 @@ public:
     }
 
     bool write_enabled() const override;
+
+    bool concurrent_reads() const override
+    {
+        return true; // pread uses an explicit offset and a private buffer.
+    }
+
     bool is_zero(std::uint64_t offset, std::uint64_t length) const override;
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> data) override;

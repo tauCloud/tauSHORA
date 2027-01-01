@@ -200,6 +200,11 @@ logged_session::logged_session(
         {frame_limit(s.config), s.index.slots / new_slots, s.config.segment_bytes * s.config.segments / page}
     );
     s.heat = std::make_unique<dirty_set>(limit, options);
+    if (limit >= 32768)
+    {
+        s.heat->begin_replay();
+    }
+    s.image_limit = std::min<std::size_t>(64_MiB / page, s.config.segment_bytes * s.config.segments / (8 * page));
     const wl::visitor replay = [&](const auto& point, op type, items frame)
     {
         s.apply(point.lsn, type, frame);
@@ -234,6 +239,7 @@ logged_session::logged_session(
         // An unaligned page can span two proof intervals.
         s.array->enable_logged_reads(2 * shora_fs::region_size);
     }
+    s.heat->finish_replay();
     s.base->replay_ownership_.reset();
     s.space.committed = s.space.visible;
     s.limit_frames();
@@ -843,6 +849,7 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
                 }
             }
             space.committed = writer->commit().lsn;
+            commit_images();
         }
         catch (const error& e)
         {
@@ -1206,9 +1213,10 @@ void logged_session::state::publish(
                     plan.back().visible += page;
                     continue;
                 }
-                valid(crc32c(value.bytes) == value.crc);
+                const auto& image = std::get<byte_buffer>(value.data);
+                valid(crc32c(image) == value.crc);
                 const auto start = bytes.size();
-                bytes.insert(bytes.end(), value.bytes.begin(), value.bytes.end());
+                bytes.insert(bytes.end(), image.begin(), image.end());
                 if (!plan.empty() && plan.back().visible == plan.back().bytes.size() && plan.back().bytes.size() < 8_MiB
                     && plan.back().logical + plan.back().bytes.size() == offset)
                 {
@@ -1424,8 +1432,9 @@ void logged_session::state::carry(items frame)
         node.pages.emplace(
             offset,
             dirty{
-                {image.bytes.begin(), image.bytes.end()},
-                crc32c(image.bytes),
+                heat ? decltype(dirty::data){location{image.position}}
+                     : decltype(dirty::data){byte_buffer(image.bytes.begin(), image.bytes.end())},
+                image.checksum,
                 image.dirty_since,
                 space.visible + 1,
                 image.user_lsn,
@@ -1451,13 +1460,16 @@ void logged_session::state::carry(items frame)
     {
         auto& prior = it->second;
         valid(
-            prior.length == length && prior.lsn == source && prior.since == image.dirty_since
-            && prior.user_lsn == image.user_lsn && std::ranges::equal(prior.bytes, image.bytes)
+            !prior.direct && prior.length == length && prior.lsn == source && prior.since == image.dirty_since
+            && prior.user_lsn == image.user_lsn && std::ranges::equal(load(prior), image.bytes)
         );
         retire(image.inode, offset, prior, true);
         prior.lsn = space.visible + 1;
         if (heat)
         {
+            auto& ref = std::get<location>(prior.data);
+            ref.current()->position = image.position;
+            ref.position = image.position;
             valid(heat->carry(id, source, prior.lsn));
         }
     }
@@ -2098,10 +2110,12 @@ logged_session::drain_result logged_session::state::drain(
 
 void logged_session::state::copy_pages(wl::writer& media, const dirty_set::pack& plan)
 {
+    prefetch(plan);
     for (const auto& p : plan.carry)
     {
         const auto& value = nodes.at(p.id.ino).pages.at(p.id.offset);
-        valid(p.lsn == value.lsn && p.user_lsn == value.user_lsn && crc32c(value.bytes) == value.crc);
+        const auto& image = load(value);
+        valid(p.lsn == value.lsn && p.user_lsn == value.user_lsn && crc32c(image) == value.crc);
         const auto original = require_value(heat->find(p.id, 0), errc::corrupt, "missing dirty page");
         encoder e;
         e.u32(3);
@@ -2110,11 +2124,12 @@ void logged_session::state::copy_pages(wl::writer& media, const dirty_set::pack&
         e.u32(original.rewrites);
         e.u8(p.hot);
         e.u64(value.length);
-        const std::array frame{
+        std::array frame{
             wl::item{wl::item_type::metadata, e.bytes},
-            wl::item{wl::item_type::page, value.bytes, p.id.ino, p.id.offset, p.user_lsn, value.since}
+            wl::item{wl::item_type::page, image, p.id.ino, p.id.offset, p.user_lsn, value.since}
         };
         const auto point = media.append(op::carry, frame);
+        frame[1].position = wl::format_v2::first_page(config, point.end, frame);
         apply(point.lsn, op::carry, frame);
         records.back().point = point;
     }
@@ -3152,9 +3167,10 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
                 offset += n;
                 continue;
             }
-            require(crc32c(value.bytes) == value.crc, errc::io, "damaged logged page");
+            const auto& image = load(value);
+            require(crc32c(image) == value.crc, errc::io, "damaged logged page");
             const auto n = std::min(page - offset % page, end - offset);
-            std::ranges::copy(std::span(value.bytes).subspan(offset % page, n), dest.begin());
+            std::ranges::copy(std::span(image).subspan(offset % page, n), dest.begin());
             dest = dest.subspan(n);
             offset += n;
             ++it;
@@ -3494,6 +3510,10 @@ void logged_session::state::content(
     const bool dense = old.allocated == aligned(old.size + page - 1);
     image_charge charge;
     decltype(node.pages) replacement;
+    // A single inline write cannot clip or move another key. Reuse
+    // the predecessor search after admission to splice in its node.
+    const bool single = writing && tx.direct.empty() && frame.size() == 2;
+    auto hint = node.pages.end();
     for (const auto& item : frame.subspan(1))
     {
         if (!tx.direct.empty() && at >= tx.offset)
@@ -3512,7 +3532,8 @@ void logged_session::state::content(
             item.type == wl::item_type::page && item.inode == f.ino && item.offset == at
             && item.user_lsn == space.visible + 1 && item.bytes.size() == page
         );
-        const auto it = node.pages.find(at);
+        hint = node.pages.lower_bound(at);
+        const auto it = hint != node.pages.end() && hint->first == at ? hint : node.pages.end();
         const bool inherited = it != node.pages.end() && !it->second.direct && it->second.lsn > installing;
         const bool existing = it != node.pages.end() || (dense && at < old.size) || mapped(node, at);
         const auto cost = inherited ? it->second.slots : existing ? rewrite_slots : new_slots;
@@ -3558,16 +3579,17 @@ void logged_session::state::content(
         const bool clipped = punching && (last == page || tx.offset + tx.length == f.size);
         const auto length = clipped ? first : std::min(page, f.size - at);
         valid(length && zero(item.bytes.subspan(length)));
-        // A foreground frame borrows the image allocation until append.
-        // Moving the vector preserves that span. Replay borrows media
-        // buffers only for the duration of the visitor and needs a copy.
-        auto bytes =
-            images.empty() ? byte_buffer(item.bytes.begin(), item.bytes.end()) : std::move(images[replacement.size()]);
-        replacement.emplace(
+        decltype(dirty::data) data = location{item.position};
+        if (!heat)
+        {
+            data = byte_buffer(item.bytes.begin(), item.bytes.end());
+        }
+        replacement.emplace_hint(
+            replacement.end(),
             at,
             dirty{
-                std::move(bytes),
-                crc32c(item.bytes),
+                std::move(data),
+                writer ? crc32c(item.bytes) : item.checksum,
                 item.dirty_since,
                 space.visible + 1,
                 space.visible + 1,
@@ -3622,7 +3644,25 @@ void logged_session::state::content(
             }
         }
     }
+    if (!images.empty())
+    {
+        prepare_images(images.size());
+    }
     admit(tx.type, frame, slots, 2, &f, std::move(tx.previous), charge, tx.direct.empty() ? nullptr : &tx);
+    if (!images.empty())
+    {
+        // Append may have committed an earlier group. Only now are
+        // the new absolute positions and the pending list final.
+        auto pos = wl::format_v2::first_page(config, records.back().point.end, frame);
+        for (std::size_t i = 0; i < images.size(); ++i)
+        {
+            const auto slot = std::prev(this->images.end());
+            *slot = image{pos, std::move(images[i])};
+            replacement.at(frame[i + 1].offset).data = location{pos, slot};
+            pending.splice(pending.begin(), this->images, slot);
+            pos += wl::format_v2::page_stride;
+        }
+    }
     if (writer && !tx.direct.empty())
     {
         append_direct(tx, payload);
@@ -3665,10 +3705,11 @@ void logged_session::state::content(
     }
     for (const auto& [offset, value] : replacement)
     {
-        if (auto it = node.pages.find(offset); it != node.pages.end())
+        const auto it = single ? hint : node.pages.find(offset);
+        if (it != node.pages.end() && it->first == offset)
         {
             retire(f.ino, offset, it->second, !value.direct);
-            node.pages.erase(it);
+            hint = node.pages.erase(it);
         }
         if (heat && !value.direct)
         {
@@ -3681,7 +3722,14 @@ void logged_session::state::content(
             );
         }
     }
-    node.pages.merge(replacement);
+    if (single)
+    {
+        node.pages.insert(hint, replacement.extract(replacement.begin()));
+    }
+    else
+    {
+        node.pages.merge(replacement);
+    }
     visible_bytes = visible_bytes - old.allocated + f.allocated;
     node.info = std::move(f);
 }

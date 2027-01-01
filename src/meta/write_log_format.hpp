@@ -17,6 +17,10 @@ byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::
 // Includes the next segment header and any PAD needed before the frame.
 std::uint64_t frame_end(const binding& config, std::uint64_t previous, std::span<const item> items);
 
+// Frames with one metadata item followed by complete pages.
+std::uint64_t first_page(const binding& config, std::uint64_t end, std::span<const item> items);
+inline constexpr std::size_t page_stride = 44 + block_bytes;
+
 anchor encode(
     const binding& config,
     const head& durable,

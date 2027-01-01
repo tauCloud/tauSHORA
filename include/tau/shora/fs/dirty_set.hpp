@@ -105,6 +105,12 @@ public:
     dirty_set(std::size_t capacity, const policy& options);
     ~dirty_set();
 
+    // On an empty table, defer building the ordered index until
+    // recovery ends or the first range query. LSN order, page
+    // accounting and rewrite statistics are maintained throughout.
+    void begin_replay();
+    void finish_replay();
+
     std::size_t size() const;
     std::size_t hot_pages() const;
     std::size_t pinned_pages() const;

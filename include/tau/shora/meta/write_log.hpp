@@ -87,12 +87,15 @@ enum class item_type : std::uint32_t
 };
 
 // Metadata stays opaque to the media layer. A page carries exactly 4 KiB and
-// its logical identity. Only page items use the four fields after bytes.
+// its logical identity. Only page items use the fields after bytes.
 struct item
 {
     item_type type;
     std::span<const std::uint8_t> bytes;
     std::uint64_t inode = 0, offset = 0, user_lsn = 0, dirty_since = 0;
+    // Set by the decoder for visitors. Never trusted on append.
+    std::uint32_t checksum = 0;
+    std::uint64_t position = 0;
 };
 
 struct inspection

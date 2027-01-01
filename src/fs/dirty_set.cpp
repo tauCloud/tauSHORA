@@ -4,6 +4,7 @@
 #include <array>
 #include <iterator>
 #include <tuple>
+#include <unordered_map>
 
 namespace tau::shora
 {
@@ -58,6 +59,16 @@ struct dirty_set::implementation
         slot next = 0;
         int height = 0;
     };
+
+    struct hash
+    {
+        std::size_t operator()(key id) const
+        {
+            return id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page_size;
+        }
+    };
+
+    std::optional<std::unordered_map<key, slot, hash>> replay;
 
     policy options;
     std::size_t capacity;
@@ -115,6 +126,11 @@ struct dirty_set::implementation
 
     slot lookup(key id) const
     {
+        if (replay)
+        {
+            const auto it = replay->find(id);
+            return it == replay->end() ? 0 : it->second;
+        }
         auto i = root;
         while (i && nodes[i].value.id != id)
         {
@@ -130,6 +146,32 @@ struct dirty_set::implementation
         const auto& right = nodes[n.child[1]];
         n.total = left.total + single(n.value) + right.total;
         n.height = 1 + std::max(left.height, right.height);
+    }
+
+    using entry = std::pair<key, slot>;
+
+    slot build(std::span<const entry> sorted)
+    {
+        if (sorted.empty())
+        {
+            return 0;
+        }
+        const auto mid = sorted.size() / 2;
+        const auto i = sorted[mid].second;
+        nodes[i].child = {build(sorted.first(mid)), build(sorted.subspan(mid + 1))};
+        refresh(i);
+        return i;
+    }
+
+    void finish()
+    {
+        if (replay)
+        {
+            std::vector<entry> order(replay->begin(), replay->end());
+            replay.reset();
+            std::ranges::sort(order);
+            root = build(order);
+        }
     }
 
     slot rotate(slot i, unsigned side)
@@ -302,13 +344,29 @@ dirty_set::dirty_set(std::size_t capacity, const policy& options)
 
 dirty_set::~dirty_set() = default;
 
+void dirty_set::begin_replay()
+{
+    require(!size() && impl_->pins.empty(), errc::invalid, "dirty replay needs an empty table");
+    impl_->replay.emplace();
+}
+
+void dirty_set::finish_replay()
+{
+    impl_->finish();
+}
+
 std::size_t dirty_set::size() const
 {
+    if (impl_->replay)
+    {
+        return impl_->replay->size();
+    }
     return impl_->nodes[impl_->root].total.count;
 }
 
 std::size_t dirty_set::hot_pages() const
 {
+    impl_->finish();
     return size() - impl_->nodes[impl_->root].total.cold;
 }
 
@@ -319,6 +377,7 @@ std::size_t dirty_set::pinned_pages() const
 
 std::pair<std::size_t, std::size_t> dirty_set::counts(std::uint64_t ino) const
 {
+    impl_->finish();
     const auto total = impl_->range(impl_->root, {ino, 0}, {ino, UINT64_MAX});
     return {total.count, total.count - total.cold};
 }
@@ -370,11 +429,18 @@ void dirty_set::write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::opti
             i = static_cast<implementation::slot>(s.nodes.size());
             s.nodes.emplace_back();
         }
+        if (s.replay)
+        {
+            s.replay->emplace(id, i);
+        }
         s.pinned_count += covered;
     }
     s.append(i, lsn);
     s.nodes[i].value = p;
-    s.root = s.edit(s.root, i, false);
+    if (!s.replay)
+    {
+        s.root = s.edit(s.root, i, false);
+    }
 }
 
 void dirty_set::restore(const page& value)
@@ -384,7 +450,10 @@ void dirty_set::restore(const page& value)
     write(value.id, value.lsn, value.last_ms, value.first_ms);
     const auto i = s.lookup(value.id);
     s.nodes[i].value = value;
-    s.root = s.edit(s.root, i, false);
+    if (!s.replay)
+    {
+        s.root = s.edit(s.root, i, false);
+    }
 }
 
 bool dirty_set::carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn)
@@ -408,7 +477,14 @@ bool dirty_set::erase(key id, std::uint64_t source_lsn)
     }
     s.pinned_count -= pinned(id);
     s.unlink(i);
-    s.root = s.edit(s.root, i, true);
+    if (s.replay)
+    {
+        s.replay->erase(id);
+    }
+    else
+    {
+        s.root = s.edit(s.root, i, true);
+    }
     s.nodes[i].next = s.spare;
     s.spare = i;
     return true;
@@ -416,11 +492,13 @@ bool dirty_set::erase(key id, std::uint64_t source_lsn)
 
 void dirty_set::pin(key start, std::uint64_t length)
 {
+    impl_->finish();
     impl_->change(rounded(start, length), true);
 }
 
 void dirty_set::unpin(key start, std::uint64_t length)
 {
+    impl_->finish();
     impl_->change(rounded(start, length), false);
 }
 
@@ -438,6 +516,7 @@ std::span<const interval> dirty_set::pins() const
 
 dirty_set::readiness dirty_set::service(const request& turn, std::size_t cold_pages)
 {
+    impl_->finish();
     auto& s = *impl_;
     const auto& p = s.options;
     const auto pressure = std::max(turn.ring_percent, turn.reserved_percent);

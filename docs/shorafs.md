@@ -52,6 +52,13 @@ behind this backlog. Preflight covers every frame and mandatory copy.
 A sync covering new references waits for the array flush before
 committing on every leg. This can include a sync on another file.
 
+Dirty bytes include pages held only in the log. A [separate image
+cache](shorafs-logged.md#memory-at-the-frame-limit) keeps recently used
+pages. A miss reads the log and checks the image against the recorded
+CRC32C. A failed read or checksum retries the other leg if available.
+If no copy verifies, the session fails. Recovery still checks every
+configured leg on a writable open.
+
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
 Mounted turns with inline data take up to 1,024 records, or up to
