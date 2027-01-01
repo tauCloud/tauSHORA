@@ -33,6 +33,7 @@
 
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <linux/fuse.h>
 #include <linux/magic.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
@@ -70,6 +71,7 @@ struct session_state
     std::uint64_t handle = 0;
     bool trace = false;
     bool kernel_cache = false;
+    bool parallel_direct = false;
     bool allow_no_open = false;
     bool no_open = false;
     bool no_opendir = false;
@@ -119,16 +121,20 @@ struct session_state
         {
             fi->fh |= synchronous;
         }
-        // Leave O_DIRECT to Linux's IOCB_DIRECT path. FOPEN_DIRECT_IO
-        // bypasses its coordination with cached and mapped pages.
-        fi->direct_io = !kernel_cache;
-        fi->keep_cache = kernel_cache && !(fi->flags & O_TRUNC);
+        // Normally leave O_DIRECT to Linux's IOCB_DIRECT path. With
+        // parallel writes, exclude live cached handles and drop old pages.
+        const bool direct = parallel_direct && (fi->flags & O_DIRECT);
+        fi->direct_io = !kernel_cache || direct;
+        fi->keep_cache = kernel_cache && !direct && !(fi->flags & O_TRUNC);
+#if FUSE_VERSION >= 315
+        fi->parallel_direct_writes = direct;
+#endif
         // CREATE still supplies a handle with known flags. Older kernels
         // can suppress even its RELEASE after the first OPEN gets ENOSYS.
         // The CREATE lookup alone pins this inode in no-open mode.
         if (!no_open)
         {
-            refs.add_open(ino);
+            refs.add_open(ino, direct);
         }
     }
 
@@ -180,6 +186,15 @@ enum class interruption
 
 void reclaim_unlinked(auto& state) noexcept;
 
+struct page_write
+{
+    std::span<const std::uint8_t> source;
+    fuse_ino_t ino;
+    off_t offset;
+    const write_log::prepared_page* prepared = nullptr;
+    bool reply = false;
+};
+
 struct read_range
 {
     fuse_ino_t ino = 0;
@@ -197,7 +212,8 @@ struct callbacks
         F fn,
         bool writes = false,
         interruption policy = interruption::allowed,
-        read_range range = {}
+        read_range range = {},
+        page_write* page = nullptr
     ) noexcept;
     static void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi);
     template <bool plus>
@@ -207,7 +223,8 @@ struct callbacks
 
 template <class State>
 template <cli::request_op op, class F>
-void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption policy, read_range range) noexcept
+void callbacks<
+    State>::request(fuse_req_t req, F fn, bool writes, interruption policy, read_range range, page_write* page) noexcept
 {
     auto& state = *static_cast<State*>(fuse_req_userdata(req));
     auto* stats = op == cli::request_op::other ? nullptr : state.stats;
@@ -269,6 +286,15 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                 cli::log_maintenance::write_queue queue{state.maintenance};
                 guard = enter(queue);
             }
+            else if constexpr (
+                State::logged
+                && (op == cli::request_op::read || op == cli::request_op::getattr || op == cli::request_op::lookup
+                    || op == cli::request_op::statfs)
+            )
+            {
+                cli::log_maintenance::observation view{state.maintenance};
+                guard = enter(view);
+            }
             else
             {
                 guard = enter(state.maintenance);
@@ -279,6 +305,15 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
             }
             return guard;
         };
+        constexpr bool prepare = State::logged && op == cli::request_op::write;
+        std::conditional_t<prepare, std::optional<write_log::prepared_page>, std::nullptr_t> prepared{};
+        if constexpr (prepare)
+        {
+            if (page->source.size() == 4_KiB && page->offset >= 0 && !(page->offset % 4_KiB))
+            {
+                page->prepared = &prepared.emplace(page->source, page->ino, page->offset);
+            }
+        }
         auto hold = acquire(head);
         if (!hold.owns_lock())
         {
@@ -320,18 +355,35 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                     reject(EINTR);
                     return;
                 }
-                if (auto hint = state.fs.prepare_read_hint(range.ino, range.offset, range.length))
+                std::optional<logged_session::image_read> image;
+                if constexpr (State::logged)
                 {
-                    // No inode or handle crosses this boundary. A logged
-                    // hint can pin a band but never serves user data.
+                    image = state.fs.prepare_image(range.ino, range.offset);
+                }
+                auto hint = image ? nullptr : state.fs.prepare_read_hint(range.ino, range.offset, range.length);
+                if (image || hint)
+                {
+                    // A native hint only warms the cache. Revalidate any
+                    // inline page against its absolute position and LSN.
                     if (stats)
                     {
                         sample.ready = 0;
                         sample.unlocked = monotonic_ns();
                     }
                     hold.unlock();
-                    hint();
-                    hint = {};
+                    if (!image || !image->resident())
+                    {
+                        cli::yield_receiver();
+                    }
+                    if (image)
+                    {
+                        image->fetch();
+                    }
+                    else
+                    {
+                        hint();
+                        hint = {};
+                    }
                     if (stats)
                     {
                         sample.hinted = monotonic_ns();
@@ -359,10 +411,22 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                     // Revalidate after any intervening transaction. The
                     // ordinary window and read callbacks run exactly once.
                     state.fs.require_live();
-                    if (!fair && interrupted())
+                    if (interrupted())
                     {
                         reject(EINTR);
                         return;
+                    }
+                    if constexpr (State::logged)
+                    {
+                        if (auto bytes = image ? image->finish() : nullptr)
+                        {
+                            state.maintenance.request(hold, [&] { state.fs.touch_access(range.ino); });
+                            timer.stop();
+                            hold.unlock();
+                            sample.reply =
+                                fuse_reply_buf(req, reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                            return;
+                        }
                     }
                 }
             }
@@ -394,6 +458,21 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         if constexpr (State::logged)
         {
             state.maintenance.request(hold, invoke);
+            if constexpr (op == cli::request_op::sync)
+            {
+                timer.stop();
+                hold.unlock();
+                sample.reply = fuse_reply_err(req, 0);
+            }
+            if constexpr (op == cli::request_op::write)
+            {
+                if (page->reply)
+                {
+                    timer.stop();
+                    hold.unlock();
+                    sample.reply = fuse_reply_write(req, page->source.size());
+                }
+            }
         }
         else
         {
@@ -1237,13 +1316,32 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 {
                     return fuse_reply_err(req, EISDIR);
                 }
+                if (state.parallel_direct && !state.refs.compatible(ino, fi->flags & O_DIRECT))
+                {
+                    return fuse_reply_err(req, EBUSY);
+                }
                 if (fi->flags & O_TRUNC)
                 {
                     state.window.invalidate(ino);
                     state.fs.truncate_zero(ino);
                 }
                 state.open_file(ino, fi);
-                int rc = fuse_reply_open(req, fi);
+                int rc = 0;
+#if FUSE_VERSION < 315
+                if (state.parallel_direct && fi->direct_io)
+                {
+                    // libfuse before 3.15 has no field for bit 6. OPEN
+                    // has a fixed Linux wire reply. CREATE stays serial
+                    // until reopen on these older libraries.
+                    constexpr unsigned parallel = 1U << 6;
+                    const fuse_open_out out{fi->fh, FOPEN_DIRECT_IO | parallel, 0};
+                    rc = fuse_reply_buf(req, reinterpret_cast<const char*>(&out), sizeof(out));
+                }
+                else
+#endif
+                {
+                    rc = fuse_reply_open(req, fi);
+                }
                 if (rc < 0)
                 {
                     release(state, ino);
@@ -1268,6 +1366,10 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info* fi)
     {
+        if (n != 4_KiB)
+        {
+            cli::yield_receiver();
+        }
         // Count callbacks waiting for admission too. An isolated request
         // on the automatic path need not walk the tree twice.
         auto& mount = *static_cast<mount_state*>(fuse_req_userdata(req));
@@ -1293,6 +1395,13 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 {
                     return reject(EINVAL);
                 }
+                if constexpr (mount_state::logged)
+                {
+                    // Only an independently pinned log image can bypass
+                    // submission. Do not yield inside a mutable read window
+                    // or refill it after the writer's invalidation.
+                    state.fs.wait_for_submission();
+                }
                 int result = 0;
                 state.window.read(
                     ino,
@@ -1317,6 +1426,11 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.write = [](fuse_req_t req, fuse_ino_t ino, const char* buf, size_t n, off_t off, fuse_file_info* fi)
     {
+        if (n > 4_KiB || fi->writepage || (fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC)))
+        {
+            cli::yield_receiver();
+        }
+        page_write page{{reinterpret_cast<const std::uint8_t*>(buf), n}, ino, off};
         request<cli::request_op::write>(
             req,
             [&](mount_state& state, auto reject)
@@ -1354,7 +1468,15 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 {
                     const bool buffered = state.kernel_cache && !(fi->flags & (O_DIRECT | O_SYNC | O_DSYNC))
                                           && !(fi->fh & mount_state::synchronous);
-                    state.fs.write(ino, off, bytes, buffered);
+                    const auto* image = off % 4_KiB == 0 ? page.prepared : nullptr;
+                    if (image)
+                    {
+                        state.fs.write(ino, off, *image->bytes, buffered, image);
+                    }
+                    else
+                    {
+                        state.fs.write(ino, off, bytes, buffered);
+                    }
                 }
                 else
                 {
@@ -1368,9 +1490,17 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     state.fs.sync();
                 }
                 state.finish(req, 'W');
+                if (mount_state::logged && pending.empty())
+                {
+                    page.reply = true;
+                    return 0;
+                }
                 return pending.empty() ? fuse_reply_write(req, n) : state.replies->submit(pending);
             },
-            true
+            true,
+            interruption::allowed,
+            {},
+            &page
         );
     };
     ops.lseek = [](fuse_req_t req, fuse_ino_t ino, off_t off, int whence, fuse_file_info*)
@@ -1391,6 +1521,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.fallocate = [](fuse_req_t req, fuse_ino_t ino, int mode, off_t offset, off_t length, fuse_file_info* fi)
     {
+        cli::yield_receiver();
         request(
             req,
             [&](mount_state& state)
@@ -1437,6 +1568,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                              size_t length,
                              int flags)
     {
+        cli::yield_receiver();
         request(
             req,
             [&](mount_state& state)
@@ -1660,7 +1792,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     state.fs.sync();
                 }
                 state.finish(req, 'S');
-                return fuse_reply_err(req, 0);
+                return mount_state::logged ? 0 : fuse_reply_err(req, 0);
             },
             true
         );
@@ -1668,7 +1800,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     ops.fsyncdir = ops.fsync;
     ops.statfs = [](fuse_req_t req, fuse_ino_t)
     {
-        request(
+        request<cli::request_op::statfs>(
             req,
             [&](mount_state& state)
             {
@@ -1729,6 +1861,9 @@ struct frontend_options
     bool join_raid6_reads = false;
     unsigned workers = 1;
     unsigned uring_depth = 0;
+    bool clone_fd = false;
+    bool classic_loop = false;
+    bool parallel_direct = false;
     std::unique_ptr<cli::fair_requests> fair;
     std::unique_ptr<cli::request_stats> stats;
     std::unique_ptr<cli::member_stats> members;
@@ -1849,6 +1984,10 @@ fs_read_ahead::statistics serve(
     if (options.workers > 1)
     {
         require(pool != nullptr, errc::resource, "cannot allocate FUSE worker pool");
+        if (options.clone_fd)
+        {
+            fuse_loop_cfg_set_clone_fd(pool.get(), 1);
+        }
         fuse_loop_cfg_set_max_threads(pool.get(), options.workers);
         fuse_loop_cfg_set_idle_threads(pool.get(), options.workers);
     }
@@ -1856,6 +1995,7 @@ fs_read_ahead::statistics serve(
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
     state.kernel_cache = options.kernel_cache;
+    state.parallel_direct = options.parallel_direct;
     state.allow_no_open = !options.read_ahead && (!fs.writable() || (options.no_open && fs.format_version() >= 3));
     // A bounded stat can scan the inode chain and walk an extent tree.
     auto ops = callbacks<mount_state>::operations(options.kernel_cache && !options.bounded);
@@ -1893,6 +2033,8 @@ fs_read_ahead::statistics serve(
         {
             if (mount.fs.writable())
             {
+                conn->max_background = 64;
+                conn->congestion_threshold = 48;
                 conn->max_write = std::min<unsigned>(conn->max_write, mount.fs.max_write());
             }
         }
@@ -1909,6 +2051,10 @@ fs_read_ahead::statistics serve(
             // Use SETATTR for O_TRUNC so the size, mode and timestamps
             // travel together. Keep the write-through fsync contract.
 #if FUSE_VERSION >= 318
+            if (mount.parallel_direct)
+            {
+                fuse_unset_feature_flag(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+            }
             fuse_unset_feature_flag(conn, FUSE_CAP_WRITEBACK_CACHE);
             fuse_unset_feature_flag(conn, FUSE_CAP_ATOMIC_O_TRUNC);
 #else
@@ -1973,7 +2119,14 @@ fs_read_ahead::statistics serve(
         // Native cache fills can overlap. Filesystem operations and
         // trace samples still run under the maintenance guard.
 #if FUSE_VERSION >= 312
-        result = pool ? fuse_session_loop_mt(session.get(), pool.get()) : fuse_session_loop(session.get());
+        if (mount_state::logged && pool && fs.writable() && !options.classic_loop && !options.clone_fd && !state.uring)
+        {
+            result = cli::log_loop(session.get(), options.workers);
+        }
+        else
+        {
+            result = pool ? fuse_session_loop_mt(session.get(), pool.get()) : fuse_session_loop(session.get());
+        }
 #else
         result = fuse_session_loop(session.get());
 #endif
@@ -2039,6 +2192,7 @@ int main(int argc, char** argv)
         file_writeback_options writeback;
         std::vector<std::string> logs;
         bool drain_log = false;
+        bool log_direct = false;
         bool no_parallel = false;
         bool workers_set = false;
         std::string tier;
@@ -2109,6 +2263,11 @@ int main(int argc, char** argv)
             {
                 require(logs.size() < 2 && argv[first][0], errc::invalid, "expected one or two --write-log files");
                 logs.emplace_back(argv[first++]);
+            }
+            else if ((op == "mount" || op == "check") && option == "--log-direct")
+            {
+                require(!log_direct, errc::invalid, "duplicate --log-direct");
+                log_direct = true;
             }
             else if (op == "mount" && option == "--drain-log")
             {
@@ -2347,6 +2506,21 @@ int main(int argc, char** argv)
                     option == "--adaptive-requests" ? cli::fair_requests::poll : std::chrono::milliseconds{};
                 frontend.fair = std::make_unique<cli::fair_requests>(grace);
             }
+            else if (op == "mount" && option == "--classic-loop")
+            {
+                require(!frontend.classic_loop, errc::invalid, "duplicate --classic-loop");
+                frontend.classic_loop = true;
+            }
+            else if (op == "mount" && option == "--parallel-direct-writes")
+            {
+                require(!frontend.parallel_direct, errc::invalid, "duplicate --parallel-direct-writes");
+                frontend.parallel_direct = true;
+            }
+            else if (op == "mount" && option == "--clone-fd")
+            {
+                require(!frontend.clone_fd, errc::invalid, "duplicate --clone-fd");
+                frontend.clone_fd = true;
+            }
             else if (option == "--workers" && first < argc)
             {
                 const auto count = number(argv[first++]);
@@ -2412,6 +2586,11 @@ int main(int argc, char** argv)
             !frontend.fair || frontend.workers > 1,
             errc::invalid,
             "both --fair-requests and --adaptive-requests require --workers 2..32"
+        );
+        require(
+            !frontend.clone_fd || (frontend.workers > 1 && !frontend.uring_depth),
+            errc::invalid,
+            "--clone-fd needs multiple classic workers"
         );
         const bool writable_pipeline = op == "mount" && pipeline && !read_only;
         require(
@@ -2489,7 +2668,8 @@ int main(int argc, char** argv)
             "N] "
             "MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--write-log FILE [--write-log FILE] [--drain-log]] [--read-only [--bounded]] "
+            "DIRECTORY [--linux] [--write-log FILE [--write-log FILE] [--log-direct] [--drain-log]] [--read-only "
+            "[--bounded]] "
             "[--admin SOCKET] [--tier FILE] [--tier-direct] "
             "[--tier-random] "
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
@@ -2499,9 +2679,9 @@ int main(int argc, char** argv)
             "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]]] "
             "[--defer-band-close|--no-defer-band-close] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--kernel-cache [--no-open]] [--fuse-debug] [--trace-requests] "
+            "[--pace-resets] [--kernel-cache [--no-open|--parallel-direct-writes]] [--fuse-debug] [--trace-requests] "
             "[--request-stats|--path-stats] "
-            "[--member-stats] [--workers N] "
+            "[--member-stats] [--workers N [--clone-fd|--classic-loop]] "
             "[--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads "
@@ -2518,6 +2698,17 @@ int main(int argc, char** argv)
             errc::invalid,
             "--drain-log needs a writable --write-log mount"
         );
+        require(
+            !frontend.classic_loop || (writable && !logs.empty() && !frontend.uring_depth && !frontend.clone_fd),
+            errc::invalid,
+            "--classic-loop needs a writable --write-log mount with the shared FUSE descriptor"
+        );
+        require(
+            !frontend.parallel_direct || (!logs.empty() && writable && frontend.kernel_cache && !frontend.no_open),
+            errc::invalid,
+            "--parallel-direct-writes needs a writable --write-log --kernel-cache mount with OPEN"
+        );
+        require(!log_direct || !logs.empty(), errc::invalid, "--log-direct needs --write-log");
         if (!logs.empty())
         {
             require(
@@ -2536,7 +2727,7 @@ int main(int argc, char** argv)
             );
             auto devices = open_members(paths, physical, writable, op == "mount");
             const auto cache = index_pages ? logged_index_cache{index_pages, index_pages} : logged_index_cache{};
-            cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic, cache);
+            cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic, cache, log_direct);
             if (op == "check")
             {
                 fs.check();
@@ -2546,7 +2737,7 @@ int main(int argc, char** argv)
             }
             // A log sync may arrive behind the very first cold read.
             // Drop the guard for that miss too, even at depth one.
-            frontend.parallel_reads = can_overlap && !no_parallel;
+            frontend.parallel_reads = !no_parallel && frontend.workers > 1 && !frontend.read_ahead;
             if (!drain_log)
             {
                 fs.allow_fast_close();

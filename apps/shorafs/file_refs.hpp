@@ -15,6 +15,7 @@ class file_refs
     struct count
     {
         std::uint64_t lookups = 0, open = 0;
+        bool direct = false;
     };
 
     mutable std::mutex mutex_;
@@ -47,10 +48,21 @@ public:
         ++files_[ino].lookups;
     }
 
-    void add_open(std::uint64_t ino)
+    // OPEN and CREATE serialize on the request guard. A concurrent
+    // RELEASE can only remove a conflict. A mapping pins its open file.
+    bool compatible(std::uint64_t ino, bool direct) const
     {
         const std::scoped_lock lock(mutex_);
-        ++files_[ino].open;
+        const auto it = files_.find(ino);
+        return it == files_.end() || !it->second.open || it->second.direct == direct;
+    }
+
+    void add_open(std::uint64_t ino, bool direct)
+    {
+        const std::scoped_lock lock(mutex_);
+        auto& entry = files_[ino];
+        entry.direct = direct;
+        ++entry.open;
     }
 
     bool forget(std::uint64_t ino, std::uint64_t n)

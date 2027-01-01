@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 
 namespace tau::shora::cli
 {
@@ -20,6 +21,10 @@ class log_group
     std::uint64_t admitted_ = 0, through_ = 0;
     std::condition_variable_any ready_;
     fair_requests writers_;
+    // A contender holds this only until it acquires the request guard,
+    // never during a callback or a wait for the installer. The installer
+    // crosses it *without* the guard at retirement slice boundaries.
+    std::mutex handoff_;
 
     struct admission
     {
@@ -29,7 +34,7 @@ class log_group
 
         auto acquire() const
         {
-            std::unique_lock lock(mutex);
+            auto lock = group.enter(mutex);
             --group.queued_;
             if (++group.admitted_ == group.through_)
             {
@@ -43,8 +48,43 @@ class log_group
     };
 
 public:
+    std::unique_lock<std::mutex> enter(std::mutex& mutex)
+    {
+        std::unique_lock guard(mutex, std::try_to_lock);
+        if (!guard)
+        {
+            const std::scoped_lock turn(handoff_);
+            guard.lock();
+        }
+        return guard;
+    }
+
+    void between_slices(unsigned slice)
+    {
+        std::this_thread::yield();
+        // A yield alone can let us take the guard dozens of times
+        // while a woken receiver is still waiting to run.
+        // Cross periodically. Doing so on every short slice can
+        // force a pair of context switches per 128 retirements.
+        if (slice % 8 == 0)
+        {
+            const std::scoped_lock turn(handoff_);
+        }
+    }
+
     std::unique_lock<std::mutex> acquire(std::mutex& mutex, logged_session& session)
     {
+        // Skip the FIFO node only when no writer is waiting. Recheck
+        // under the guard so we cannot consume another cohort's turn.
+        if (!queued())
+        {
+            std::unique_lock lock(mutex, std::try_to_lock);
+            if (lock && !queued())
+            {
+                session.stats();
+                return lock;
+            }
+        }
         ++queued_;
         admission head{*this, mutex, session};
         return writers_.acquire(head, [] { return false; });
@@ -62,6 +102,11 @@ public:
 
     void sync(logged_session& session, std::mutex& mutex)
     {
+        if (!through_ && !queued())
+        {
+            session.sync();
+            return;
+        }
         const auto cut = session.stats();
         if (cut.visible == cut.committed)
         {
@@ -74,6 +119,7 @@ public:
         const auto target = through_;
         if (admitted_ < target)
         {
+            yield_receiver();
             ready_.wait(mutex, [&] { return admitted_ >= target; });
         }
         if (through_ == target)

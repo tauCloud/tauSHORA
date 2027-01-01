@@ -9,6 +9,7 @@ namespace tau::shora
 byte_buffer logged_session::state::transaction::encode(std::uint64_t zone_length) const
 {
     encoder e;
+    e.bytes.reserve(128 + result.name.size());
     e.u32(!direct.empty() ? 5 : installing ? 4 : 3);
     if (installing || !direct.empty())
     {
@@ -219,7 +220,7 @@ logged_session::logged_session(
     };
     if (access == mode::writable)
     {
-        s.writer = std::make_unique<wl::writer>(s.config, logs, points, true, replay);
+        s.writer = std::make_unique<wl::writer>(s.config, logs, points, false, replay);
         if (s.writer->durable().floor != points.applied)
         {
             s.verify_pack();
@@ -525,7 +526,7 @@ void logged_session::state::live() const
 {
     if (submitting)
     {
-        submitted.wait(*request_mutex, [&] { return !submitting; });
+        await_submission([&] { return !submitting; });
     }
     check_health();
 }
@@ -538,7 +539,10 @@ void logged_session::state::writable() const
 
 const logged_session::file* logged_session::state::visible(std::uint64_t ino) const
 {
-    live();
+    // append_direct drops the guard only after creating the old shadow.
+    // Until content publishes the replacements, names, sizes and pages
+    // still describe the previous edit. Never consult the live array here.
+    check_health();
     if (auto it = nodes.find(ino); it != nodes.end())
     {
         return &it->second.info;
@@ -862,7 +866,7 @@ bool logged_session::wait_for_flush()
     {
         return false;
     }
-    s.submitted.wait(*s.request_mutex, [&] { return s.failed || !pending(); });
+    s.await_submission([&] { return s.failed || !pending(); });
     s.live();
     return true;
 }
@@ -877,10 +881,7 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
     const auto target = space.visible;
     while (flushing || !queued.requests.empty())
     {
-        submitted.wait(
-            *request_mutex,
-            [&] { return failed || space.committed >= target || (!flushing && queued.requests.empty()); }
-        );
+        await_submission([&] { return failed || space.committed >= target || (!flushing && queued.requests.empty()); });
         live();
         if (space.committed >= target)
         {
@@ -939,6 +940,16 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
             throw;
         }
     }
+}
+
+void logged_session::check_health() const
+{
+    state_->check_health();
+}
+
+bool logged_session::submitting() const
+{
+    return state_->submitting;
 }
 
 void logged_session::sync()
@@ -2070,6 +2081,7 @@ logged_session::drain_result logged_session::drain()
 
 void logged_session::state::pause(std::unique_lock<std::mutex>& guard, const std::function<void()>& between)
 {
+    before_wait();
     guard.unlock();
     if (between)
     {
@@ -2574,6 +2586,7 @@ void logged_session::state::rebase(
         }
         if (guard && next.holes.size() > step_frames)
         {
+            before_wait();
             guard->unlock();
             next.holes.clear();
             guard->lock();
@@ -2765,6 +2778,7 @@ void logged_session::state::member_work(
         }
         return;
     }
+    before_wait();
     guard->unlock();
     {
         stripe_array snapshot(*array, config.volume, base->delta_table_ ? std::string{} : base->index_);
@@ -3120,22 +3134,32 @@ void logged_session::state::submit(
     transaction tx,
     std::span<byte_buffer> images,
     std::span<const std::uint64_t> offsets,
-    std::span<const std::uint8_t> payload
+    std::span<const std::uint8_t> payload,
+    const wl::prepared_page* prepared
 )
 {
-    std::vector<wl::item> frame;
-    frame.reserve(images.size() + 1);
-    frame.push_back({wl::item_type::metadata, {}});
-    tx.previous.reserve(images.size());
-    if (!images.empty())
+    const auto count = prepared ? 1 : images.size();
+    const wl::item metadata{wl::item_type::metadata, {}};
+    std::array local{metadata, metadata};
+    std::vector<wl::item> large;
+    std::span<wl::item> frame = local;
+    if (count > 1)
+    {
+        large.resize(count + 1, metadata);
+        frame = large;
+    }
+    frame = frame.first(count + 1);
+    tx.previous.reserve(count);
+    if (count)
     {
         const auto existing = nodes.find(tx.result.ino);
         const decltype(inode::pages) empty_pages;
         const auto& pages = existing == nodes.end() ? empty_pages : existing->second.pages;
         auto offset = aligned(tx.type == op::write ? tx.offset : tx.result.size);
 
-        for (const auto& image : images)
+        for (std::size_t i = 0; i < count; ++i)
         {
+            const auto& image = prepared ? *prepared->bytes : images[i];
             if (!offsets.empty())
             {
                 offset = offsets.front();
@@ -3149,28 +3173,50 @@ void logged_session::state::submit(
                 tx.installing = installing;
             }
             const auto since = clean ? std::bit_cast<std::uint64_t>(tx.result.attrs.ctime_ns) : it->second.since;
-            frame.push_back({wl::item_type::page, image, tx.result.ino, offset, space.visible + 1, since});
+            frame[i + 1] = {wl::item_type::page, image, tx.result.ino, offset, space.visible + 1, since};
+            frame[i + 1].prepared = prepared;
             offset += page;
         }
     }
     const auto bytes = tx.encode(base->zone_length_);
     frame.front().bytes = bytes;
     const auto before = space.visible;
+    const auto stamp = millis(tx.time);
+    const bool direct = !tx.direct.empty();
     try
     {
-        apply(space.visible + 1, tx.type, frame, images, payload);
+        // A local full-page replacement on an existing shadow has no
+        // namespace work. Keep the same content checks and admission,
+        // without decoding the metadata we just encoded.
+        const auto known = prepared ? touched.find(tx.result.ino) : touched.end();
+        if (known != touched.end())
+        {
+            content(std::move(tx), frame, images, payload);
+            known->second = space.visible;
+        }
+        else
+        {
+            apply(space.visible + 1, tx.type, frame, images, payload);
+        }
+        // Smooth the body transfer for mounted overwrite bursts only.
+        // No part of a group containing an unflushed native reference
+        // may reach the log. The commit still flushes every leg.
+        if (request_mutex && prepared && !direct && !pending_data && !flushing && queued.requests.empty())
+        {
+            writer->stage_body();
+        }
         pressure_percent(watermarks);
         if (space.visible == space.committed + 1)
         {
-            pending_ms = millis(tx.time);
+            pending_ms = stamp;
         }
         // With no dirty images there is no page deadline. Coalesce
         // metadata for 10 ms or a reference stream for its idle window.
         // The first name behind a frozen prefix starts its own window.
         // Inheriting the expired one can trigger a turn on every arrival.
-        if (records.size() == 1 || (before == installing && !records.back().ino) || !tx.direct.empty())
+        if (records.size() == 1 || (before == installing && !records.back().ino) || direct)
         {
-            idle_ms = millis(tx.time) + (tx.direct.empty() ? 10 : 200);
+            idle_ms = stamp + (direct ? 200 : 10);
         }
     }
     catch (const error& e)
@@ -3713,7 +3759,13 @@ byte_buffer logged_session::read(std::uint64_t ino, std::uint64_t offset, std::s
     return state_->read(state_->view(ino, clean), offset, length);
 }
 
-void logged_session::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered)
+void logged_session::write(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::span<const std::uint8_t> bytes,
+    bool buffered,
+    const wl::prepared_page* prepared
+)
 {
     auto& s = *state_;
     s.writable();
@@ -3778,29 +3830,37 @@ void logged_session::write(std::uint64_t ino, std::uint64_t offset, std::span<co
         }
         s.plan_direct(tx, bytes);
     }
-    images.reserve(tx.direct.empty() ? 1 + (end - 1 - aligned(offset)) / page : 2);
-    for (auto at = aligned(offset); at < end; at += page)
+    if (prepared && tx.direct.empty() && offset % page == 0 && bytes.size() == page
+        && bytes.data() == prepared->bytes->data())
     {
-        const auto start = std::max(offset, at);
-        const auto n = std::min(at + page, end) - start;
-        if (!tx.direct.empty() && n == page)
-        {
-            continue;
-        }
-        offsets.push_back(at);
-        const auto part = bytes.subspan(start - offset, n);
-        if (n == page)
-        {
-            images.emplace_back(part.begin(), part.end());
-        }
-        else
-        {
-            auto& image = images.emplace_back(s.read(node, at, page));
-            image.resize(page);
-            std::ranges::copy(part, image.data() + (start - at));
-        }
+        s.submit(std::move(tx), {}, {}, bytes, prepared);
     }
-    s.submit(std::move(tx), images, offsets, bytes);
+    else
+    {
+        images.reserve(tx.direct.empty() ? 1 + (end - 1 - aligned(offset)) / page : 2);
+        for (auto at = aligned(offset); at < end; at += page)
+        {
+            const auto start = std::max(offset, at);
+            const auto n = std::min(at + page, end) - start;
+            if (!tx.direct.empty() && n == page)
+            {
+                continue;
+            }
+            offsets.push_back(at);
+            const auto part = bytes.subspan(start - offset, n);
+            if (n == page)
+            {
+                images.emplace_back(part.begin(), part.end());
+            }
+            else
+            {
+                auto& image = images.emplace_back(s.read(node, at, page));
+                image.resize(page);
+                std::ranges::copy(part, image.data() + (start - at));
+            }
+        }
+        s.submit(std::move(tx), images, offsets, bytes);
+    }
     if (burst)
     {
         s.bypass_pages += bytes.size() / page;
@@ -3929,6 +3989,7 @@ void logged_session::state::content(
     // the predecessor search after admission to splice in its node.
     const bool single = writing && tx.direct.empty() && frame.size() == 2;
     auto hint = node.pages.end();
+    std::optional<dirty> update;
     for (const auto& item : frame.subspan(1))
     {
         if (!tx.direct.empty() && at >= tx.offset)
@@ -3999,19 +4060,25 @@ void logged_session::state::content(
         {
             data = byte_buffer(item.bytes.begin(), item.bytes.end());
         }
-        replacement.emplace_hint(
-            replacement.end(),
-            at,
-            dirty{
-                std::move(data),
-                writer ? crc32c(item.bytes) : item.checksum,
-                item.dirty_since,
-                space.visible + 1,
-                space.visible + 1,
-                length,
-                cost
-            }
-        );
+        dirty next{
+            std::move(data),
+            item.prepared ? item.prepared->checksum
+            : writer      ? crc32c(item.bytes)
+                          : item.checksum,
+            item.dirty_since,
+            space.visible + 1,
+            space.visible + 1,
+            length,
+            cost
+        };
+        if (single && it != node.pages.end())
+        {
+            update = std::move(next);
+        }
+        else
+        {
+            replacement.emplace_hint(replacement.end(), at, std::move(next));
+        }
         at += page;
     }
     // Two retained slices with proofs and one incoming node. Retain
@@ -4059,24 +4126,37 @@ void logged_session::state::content(
             }
         }
     }
-    if (!images.empty())
+    const auto* prepared = single ? frame[1].prepared : nullptr;
+    const auto count = prepared ? 1 : images.size();
+    std::vector<std::shared_ptr<byte_buffer>> buffers;
+    if (count)
     {
-        prepare_images(images.size());
+        prepare_images(count);
+        buffers.reserve(images.size());
+        for (std::size_t i = 0; i < images.size(); ++i)
+        {
+            buffers.push_back(std::make_shared<byte_buffer>());
+        }
     }
     admit(tx.type, frame, slots, 2, &f, std::move(tx.previous), charge, tx.direct.empty() ? nullptr : &tx);
     records.back().overwrite =
         writing && tx.offset % page == 0 && tx.length % page == 0 && f.size == old.size && tx.direct.empty();
     records.back().attributes = !writing && !punching && f.size == old.size;
-    if (!images.empty())
+    if (count)
     {
         // Append may have committed an earlier group. Only now are
         // the new absolute positions and the pending list final.
         auto pos = wl::format_v3::first_page(config, records.back().point.end, frame);
-        for (std::size_t i = 0; i < images.size(); ++i)
+        for (std::size_t i = 0; i < count; ++i)
         {
             const auto slot = std::prev(this->images.end());
-            *slot = image{pos, std::move(images[i])};
-            replacement.at(frame[i + 1].offset).data = location{pos, slot};
+            if (!prepared)
+            {
+                *buffers[i] = std::move(images[i]);
+            }
+            *slot = image{pos, prepared ? prepared->bytes : std::move(buffers[i])};
+            auto& target = update ? *update : replacement.at(frame[i + 1].offset);
+            target.data = location{pos, slot};
             pending.splice(pending.begin(), this->images, slot);
             pos += wl::format_v3::page_stride;
         }
@@ -4121,13 +4201,16 @@ void logged_session::state::content(
         }
         node.pages.erase(first, node.pages.end());
     }
-    for (const auto& [offset, value] : replacement)
+    const auto install = [&](std::uint64_t offset, const dirty& value)
     {
         const auto it = single ? hint : node.pages.find(offset);
         if (it != node.pages.end() && it->first == offset)
         {
             retire(f.ino, offset, it->second, !value.direct);
-            hint = node.pages.erase(it);
+            if (!single)
+            {
+                node.pages.erase(it);
+            }
         }
         if (heat && !value.direct)
         {
@@ -4139,13 +4222,23 @@ void logged_session::state::content(
                 millis(std::bit_cast<std::int64_t>(value.since))
             );
         }
-    }
-    if (single)
+    };
+    if (update)
     {
+        install(hint->first, *update);
+        hint->second = std::move(*update);
+    }
+    else if (single)
+    {
+        install(replacement.begin()->first, replacement.begin()->second);
         node.pages.insert(hint, replacement.extract(replacement.begin()));
     }
     else
     {
+        for (const auto& [offset, value] : replacement)
+        {
+            install(offset, value);
+        }
         node.pages.merge(replacement);
     }
     visible_bytes = visible_bytes - old.allocated + f.allocated;

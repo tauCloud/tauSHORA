@@ -112,13 +112,14 @@ the old writer before changing versions. Bind fresh log files.
   segment has been released. The slot containing a partial segment stays
   occupied, including any PAD needed to reach the next frame.
 * Each nonempty commit or release publishes a separate generation.
-  A commit writes the body and flushes on each leg. Adjacent frames
-  in one segment can share a body transfer and readback up to 128 KiB.
-  Wait for both legs before writing A with FUA, then wait for every
+  Persist the entire body on each leg. Adjacent frames in one segment
+  can share a transfer up to 128 KiB. A single transfer can use FUA.
+  Otherwise write all ranges and flush the leg. Wait for both legs
+  before writing A with FUA, then wait for every
   A before writing B with FUA. A release needs only the head phases.
   Format and repair write full 4 KiB slots. Ordinary updates write
   the last alignment unit of each slot. It holds all changing fields
-  and the CRC over the entire slot. Readback checks the complete slot.
+  and the CRC over the entire slot. Optional readback checks the complete slot.
   Both legs must report `independent_member_io()` for parallel dispatch.
   Queue the second leg to one worker. If the first leg finishes before
   the worker starts, the caller takes the queued work. Drain the
@@ -709,7 +710,7 @@ consumed version. Its first-dirty deadline still holds.
   This replaces the proposed fixed sweep reserve for the unpinned
   subset. Pins would break the one-placeable-page argument.
 * Commit copies before HDD publication. Persist K and the resulting D as
-  H and R. Open verifies the span and commits read back new bytes. A step
+  H and R. Open verifies the span on every supplied leg. A step
   checks the prefix on every leg against those exact anchors. Retain the
   visible suffix in RAM and recompute clipping and credits. Only release
   after the same checkpoint, graph and pack checks as explicit drain.
@@ -988,10 +989,12 @@ survivor separately.
 3. Serialize all head changes, including reclamation, through one
    committer. First satisfy the HDD dependencies below. On each leg
    write all frames through the cut, then **flush that leg and wait**.
-   After both flushes, publish the next common generation with the new
+   If a single FUA write covers the entire body on that leg, waiting for
+   it satisfies this step. There can be no other pending range, including
+   padding or a segment header. Once all legs finish, publish the new
    end and digest by writing A with FUA on all
    legs, waiting, then B with FUA on all legs and waiting. Never start
-   the next generation while copies disagree. A separate flush matters
+   the next generation while copies disagree. A multi-range flush matters
    because FUA alone need not order earlier writes
    (`include/tau/shora/device/device.hpp:46-57`). The mirrored phases
    can run concurrently across devices.

@@ -23,7 +23,7 @@ void print_help()
            "  fs admin SOCKET requests [begin]   Inspect a live request timing window or start a new one\n"
            "  fs admin SOCKET member-io          Read per-device operation times on Linux\n"
            "  fs admin SOCKET stripe-reads       Read RAID cache, prefetch and recovery counters\n"
-           "  fs log-create PATH BYTES   Create a blank write log file\n"
+           "  fs log-create [--preallocate|--block] PATH BYTES   Initialize a blank log\n"
            "  fs log-bind ID [--log-block 512|4096] (FILE FILE | --single FILE) MEMBERS...   Offline bind\n"
            "  fs log-detach ID [--profile] (FILE FILE | --single FILE) MEMBERS...   Offline detach after drain\n"
            "  fs log-repair ID (FILE FILE | --single FILE) MEMBERS...   Repair native media offline while bound\n"

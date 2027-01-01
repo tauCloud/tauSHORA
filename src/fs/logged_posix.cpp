@@ -191,7 +191,7 @@ void logged_session::exchange(std::uint64_t first, std::uint64_t second)
 void logged_session::touch_access(std::uint64_t ino)
 {
     auto& s = *state_;
-    s.live();
+    s.check_health();
     if (!s.writer || !s.visible(ino))
     {
         return;
@@ -202,6 +202,14 @@ void logged_session::touch_access(std::uint64_t ino)
     constexpr std::int64_t day = 86'400'000'000'000LL;
     if (a.atime_ns <= a.mtime_ns || a.atime_ns <= a.ctime_ns || (now >= INT64_MIN + day && a.atime_ns <= now - day))
     {
+        // An actual atime change is a new edit. Re-evaluate it after
+        // the provisional direct record and its inode have been published.
+        if (s.submitting)
+        {
+            s.live();
+            touch_access(ino);
+            return;
+        }
         a.atime_ns = now;
         state::transaction tx{op::setattr, f, f.size};
         tx.time = now;
@@ -467,7 +475,8 @@ std::size_t logged_session::max_write() const
 shora_fs::statistics logged_session::usage() const
 {
     const auto& s = *state_;
-    s.live();
+    // Count already reserved credits conservatively during submission.
+    s.check_health();
     auto usage = s.disk_usage;
     usage.live = s.visible_bytes;
     usage.used = usage.live;

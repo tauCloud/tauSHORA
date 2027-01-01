@@ -29,7 +29,8 @@ readers, write-back log binding, growth and upgrade.
 [Bind a log](shorafs-operations.md#write-log) on native v9, then add
 `--write-log FILE` for each leg in order to `mount` or `check`.
 Read-only and writable opens replay the committed suffix. Sync commits
-on every leg. Keep the log files through restart. A single leg can
+on every leg. See the [foreground measurements](shorafs-foreground.md).
+Keep the log legs through restart. A single leg can
 lose acknowledged writes on device failure regardless of RAID level.
 Ordinary unmount joins the worker, commits outstanding writes and
 leaves the log bound. It can interrupt a grouped overwrite with
@@ -122,7 +123,8 @@ copies only. Content changes invalidate them.
 Use the normal FUSE cache, worker and request statistics options.
 With multiple workers and no FUSE read-ahead, a writable log mount
 [unlocks for cold 4 KiB fills](shorafs-parallel-reads.md#write-log-mounts)
-even on the first miss. Use `--no-parallel-reads` for serialized reads.
+even on the first miss. Whole inline pages also allow unlocked reads
+on read-only log mounts. Use `--no-parallel-reads` for serialized reads.
 Staging, external tiers, native cache tuning, `--retain-read-hints`,
 bounded reads, member statistics and the admin socket are unavailable
 with the log.
@@ -403,7 +405,12 @@ On Format 3 with native v9 RAID6 and the stripe cache enabled,
 [`--join-raid6-reads`](s6-raid6-read-order.md) can join adjacent runs
 when full stripes arrive out of order. Both layout options default to off.
 [Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
-from serialization of filesystem transactions. On libfuse 3.18 or newer,
+from serialization of filesystem transactions. Multiple workers on a
+writable bound volume share a [logged receive loop](shorafs-workers.md).
+Use `--classic-loop` for the original libfuse pool.
+With multiple classic workers, `--clone-fd` asks libfuse for a
+separate device descriptor per worker. Omit it for the shared descriptor.
+On libfuse 3.18 or newer,
 [`--fuse-uring-depth 4`](shorafs-fuse-uring.md) requests an alternate
 transport and reports actual ring use by operation. Use `--read-only` without
 external caches for the [first mount after moving a set](whole-array-portability.md).
@@ -581,6 +588,11 @@ relies on the volume lease and a single namespace writer. Linux handles
 before completion. FUSE writeback caching stays off. For mapped writes,
 sync the mapped file itself before relying on a directory barrier.
 See [coherence and limits](shorafs-posix.md#kernel-cache).
+
+For concurrent O_DIRECT overwrites of one file on a writable bound mount,
+[`--parallel-direct-writes`](shorafs-workers.md#direct-opens) requires
+`--kernel-cache` and OPEN. This mode excludes live buffered handles on
+the same inode and shared mappings of direct handles.
 
 For frequent reopens on writable formats 3 and 4, try `--kernel-cache --no-open`
 without `--read-ahead`. On Linux with NO_OPEN_SUPPORT a warm open, read

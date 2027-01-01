@@ -273,10 +273,10 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
     const bool single = std::string_view(in.argv[first]) == "--single";
     offline_set members(in, first + 2);
     auto devices = open_zoned_members(members.paths, true);
-    write_log::devices logs{file_device::open(in.argv[single ? first + 1 : first], true), nullptr};
+    write_log::devices logs{file_device::open_log(in.argv[single ? first + 1 : first], true), nullptr};
     if (!single)
     {
-        logs[1] = file_device::open(in.argv[first + 1], true);
+        logs[1] = file_device::open_log(in.argv[first + 1], true);
     }
     if (op == "log-repair")
     {
@@ -345,10 +345,19 @@ void filesystem(const invocation& in)
     }
     if (op == "log-create")
     {
-        require(in.argc == 5, errc::invalid, "expected a new write log file and size in bytes");
-        const auto bytes = number(in.argv[4]);
-        require(bytes >= 6 * write_log::block_bytes, errc::bounds, "write log file too small");
-        const auto log = file_device::create(in.argv[3], bytes);
+        const bool block = in.argc == 6 && std::string_view(in.argv[3]) == "--block";
+        const bool allocate = in.argc == 6 && std::string_view(in.argv[3]) == "--preallocate";
+        require(in.argc == 5 || block || allocate, errc::invalid, "expected [--preallocate|--block] PATH BYTES");
+        const auto bytes = number(in.argv[in.argc - 1]);
+        const auto* path = in.argv[in.argc - 2];
+        require(bytes >= 6 * write_log::block_bytes, errc::bounds, "write log too small");
+        if (block)
+        {
+            file_device::initialize_block_log(path, bytes);
+        }
+        const auto log = block      ? file_device::open_log(path, true)
+                         : allocate ? file_device::create_allocated_log(path, bytes)
+                                    : file_device::create(path, bytes);
         std::cout << R"({"identity":)" << json_quote(log->identity()) << R"(,"bytes":)" << bytes << "}\n";
         return;
     }

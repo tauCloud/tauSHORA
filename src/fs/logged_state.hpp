@@ -110,7 +110,7 @@ struct logged_session::state
     struct image
     {
         std::uint64_t position = 0;
-        byte_buffer bytes{};
+        std::shared_ptr<const byte_buffer> bytes{};
     };
 
     using slots = std::list<image>;
@@ -148,6 +148,7 @@ struct logged_session::state
 
     void prepare_images(std::size_t count) const;
     void commit_images();
+    const dirty* inline_page(std::uint64_t ino, std::uint64_t offset) const;
     const byte_buffer& load(const dirty& value) const;
     void fetch(std::span<const dirty* const> batch) const;
     void prefetch(const dirty_set::pack& plan) const;
@@ -218,7 +219,29 @@ struct logged_session::state
     bool pending_data = false;
     std::uint64_t stream_ino = 0, stream_end = 0;
     std::mutex* request_mutex = nullptr;
+    void (*handoff)() = nullptr;
     mutable std::condition_variable_any submitted;
+
+    void before_wait() const
+    {
+        if (handoff)
+        {
+            handoff();
+        }
+    }
+
+    template <class Predicate>
+    void await_submission(Predicate ready) const
+    {
+        if (!ready())
+        {
+            before_wait();
+            submitted.wait(*request_mutex, ready);
+        }
+    }
+
+    template <class F>
+    void outside(F work);
     bool submitting = false, folding = false, flushing = false;
     std::uint64_t inline_until = 0, bypass_pages = 0;
     bool hold_appends = false;
@@ -467,7 +490,8 @@ struct logged_session::state
         transaction tx,
         std::span<byte_buffer> images = {},
         std::span<const std::uint64_t> offsets = {},
-        std::span<const std::uint8_t> payload = {}
+        std::span<const std::uint8_t> payload = {},
+        const wl::prepared_page* prepared = nullptr
     );
     void apply(
         std::uint64_t lsn,

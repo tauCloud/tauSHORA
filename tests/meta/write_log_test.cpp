@@ -603,7 +603,7 @@ public:
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
         aligned(offset, bytes.size());
-        before(offset >= block ? 'B' : 'A');
+        before(offset >= 2 * block ? 'D' : offset >= block ? 'B' : 'A');
         device->write_fua(offset, short_head ? bytes.first(bytes.size() / 4) : bytes);
     }
 };
@@ -756,12 +756,12 @@ void fenced(wl::writer& log)
     rejects([&] { small(log, "retry"); });
 }
 
-void parallel_io()
+void parallel_io(bool split, bool stage = false)
 {
     auto config = binding_for(2);
     for (unsigned bad : {0, 1})
     {
-        for (auto failure : std::string_view("-WFAB"))
+        for (auto failure : std::string_view(split ? "-WFAB" : "-DAB"))
         {
             auto rig = blank(2);
             std::array pair{std::make_shared<faulty_device>(), std::make_shared<faulty_device>()};
@@ -793,7 +793,7 @@ void parallel_io()
                         seen[leg] += op;
                         auto n = seen[leg].size();
                         changed.notify_all();
-                        if (failure == 'W' && op == 'F')
+                        if (failure == 'W' && n > 1)
                         {
                             return;
                         }
@@ -803,14 +803,26 @@ void parallel_io()
                         require(leg != bad || op != failure, errc::io, "injected mirror failure");
                     };
                 }
-                small(log, "second");
+                // Force PAD, a segment header and a second frame on
+                // the multi-range path, or a single small frame.
+                small(log, std::string(split ? block : 6, 's'));
+                auto publish = [&]
+                {
+                    if (stage)
+                    {
+                        log.stage_body();
+                        check(seen[0] == "W" && seen[1] == "W", "one sealed range on both legs");
+                        check(log.durable().committed.lsn == 1, "staged prefix must stay invisible");
+                    }
+                    log.commit();
+                };
                 if (failure == '-')
                 {
-                    log.commit();
+                    publish();
                 }
                 else
                 {
-                    rejects([&] { log.commit(); });
+                    rejects(publish);
                     fenced(log);
                     check(log.durable().committed.lsn == 1, "failed mirror never acknowledges the group");
                 }
@@ -820,16 +832,17 @@ void parallel_io()
             // phase always drains both workers before returning.
             for (unsigned leg : {0, 1})
             {
-                const auto* expected = failure == 'W' && leg == bad       ? "W"
-                                       : failure == 'W' || failure == 'F' ? "WF"
-                                       : failure == 'A'                   ? "WFA"
-                                                                          : "WFAB";
+                const auto* expected = failure == 'W' && (stage || leg == bad) ? "W"
+                                       : failure == 'W' || failure == 'F'      ? "WWWF"
+                                       : failure == 'D'                        ? "D"
+                                       : failure == 'A'                        ? (split ? "WWWFA" : "DA")
+                                                                               : (split ? "WWWFAB" : "DAB");
                 check(seen[leg] == expected, "failed mirror drains before the next publication phase");
                 pair[leg]->before = [](char) {};
             }
             rig.restart();
             auto selected = wl::inspect(config, devices(rig)).selected;
-            auto published = failure != 'W' && failure != 'F';
+            auto published = failure != 'D' && failure != 'W' && failure != 'F';
             check(selected.committed.lsn == (published ? 2U : 1U), "only a complete mirrored body can be published");
             wl::writer recovered(config, devices(rig));
             check(recovered.durable() == selected, "repair either completion order");
@@ -970,17 +983,21 @@ void exercise(test_rig& rig, unsigned& ack)
     try
     {
         auto two = page(log, 2);
+        log.stage_body();
         log.commit();
         ++ack;
         log.release(two);
         ++ack;
         auto three = small(log, "three");
+        log.stage_body();
         auto four = small(log, "four");
+        log.stage_body();
         log.commit();
         ++ack;
         log.release(three);
         ++ack;
         page(log, 5);
+        log.stage_body();
         log.commit();
         ++ack;
         log.release(four);
@@ -1195,6 +1212,130 @@ void cut_matrix(const test_rig& stable, scenario test, unsigned prior = 0, unsig
     }
 }
 
+// Cross a physical wrap with either a single range FUA or an early
+// segment header and a growing tail. Model sector arrival order before
+// the body fence, then both head phases of the append and the floor.
+void sector_cuts(unsigned legs, bool staged)
+{
+    constexpr std::size_t sector = wl::sector_bytes;
+    auto config = binding_for(legs);
+    config.alignment = sector;
+    auto rig = blank(legs);
+    wl::format(config, devices(rig));
+    wl::writer log(config, devices(rig));
+    for (unsigned segment = 0; segment < 2; ++segment)
+    {
+        small(log, "one");
+        page(log, 3 * segment + 2);
+        const auto end = small(log, std::string(5 * sector, 'a'));
+        check(end.end == (segment + 1ULL) * config.segment_bytes, "short first lap");
+        log.commit();
+        log.release(end);
+    }
+    small(log, "wrapped");
+    const auto prior = staged ? log.durable().committed : log.commit();
+    const test_rig before(rig);
+    const auto start = rig.scheduler->events;
+    if (staged)
+    {
+        log.stage_body();
+        check(rig.scheduler->events == start + legs, "stage only the wrapped header");
+    }
+    const byte_buffer metadata{'n'};
+    const wl::prepared_page image(byte_buffer(block, 0xa7), 7, block);
+    const std::array items{
+        wl::item{wl::item_type::metadata, metadata},
+        wl::item{wl::item_type::page, *image.bytes, 7, block, prior.lsn + 1, 19, 0, 0, &image}
+    };
+    const auto end = log.append(wl::operation::write, items);
+    log.commit();
+    check(rig.scheduler->events == start + (staged ? 5ULL : 3ULL) * legs, "unexpected body or head IO");
+    const test_rig committed(rig);
+    log.release(end);
+
+    auto recover = [&](test_rig& cut, const wl::anchor& minimum)
+    {
+        const auto result = wl::inspect(config, devices(cut)).selected;
+        check(result.committed == minimum || result.committed == end, "rollback or partial group");
+        check(result.floor == log.durable().floor || result.floor.lsn == 6, "partial floor");
+        check(result.floor.lsn <= result.committed.lsn, "floor overtook commit");
+        for (unsigned leg = 0; legs == 2 && leg < legs; ++leg)
+        {
+            const auto survivor = wl::inspect_survivor(config, leg, cut.devices[leg]).selected.committed;
+            check(survivor == minimum || survivor == end, "survivor lost prefix");
+        }
+        wl::writer restart(config, devices(cut));
+        check(restart.durable() == result, "repair changed elected head");
+    };
+
+    const auto body = 3 * block + sector;
+    for (unsigned mask = 0; mask < 512; ++mask)
+    {
+        auto cut = before;
+        for (unsigned leg = 0; leg < legs; ++leg)
+        {
+            for (unsigned i = 0; i < 9; ++i)
+            {
+                if ((mask >> i) & 1U)
+                {
+                    const auto index = leg ? 8 - i : i;
+                    const auto at = body + sector * index;
+                    std::copy_n(committed.media[leg]->bytes.begin() + at, sector, cut.media[leg]->bytes.begin() + at);
+                    if (staged)
+                    {
+                        // Interleave the header and metadata sectors with
+                        // the final page, including partial header arrival.
+                        const auto prefix = 2 * block + sector * ((index + 5) % 9);
+                        std::copy_n(
+                            committed.media[leg]->bytes.begin() + prefix,
+                            sector,
+                            cut.media[leg]->bytes.begin() + prefix
+                        );
+                    }
+                }
+            }
+        }
+        check(wl::inspect(config, devices(cut)).selected.committed == prior, "body alone published a commit");
+    }
+    // A lost sector under a valid new head is damage, never a reason
+    // to silently pick an older acknowledged prefix.
+    for (unsigned leg = 0; leg < legs; ++leg)
+    {
+        for (unsigned i = 0; i < 9; ++i)
+        {
+            auto lost = committed;
+            const auto at = body + sector * i;
+            std::copy_n(before.media[leg]->bytes.begin() + at, sector, lost.media[leg]->bytes.begin() + at);
+            rejects([&] { wl::inspect(config, devices(lost)); });
+        }
+    }
+    for (const bool floor : {false, true})
+    {
+        const auto& old = floor ? committed : before;
+        const auto& next = floor ? rig : committed;
+        for (unsigned copy : {0, 1})
+        {
+            for (auto left : {0, 1, 17, 139, 511, 512})
+            {
+                for (auto right : {0, 1, 17, 139, 511, 512})
+                {
+                    auto cut = next;
+                    for (unsigned leg = 0; leg < legs; ++leg)
+                    {
+                        const auto at = (copy + 1) * block - sector + (leg ? right : left);
+                        std::copy(
+                            old.media[leg]->bytes.begin() + at,
+                            old.media[leg]->bytes.begin() + 2 * block,
+                            cut.media[leg]->bytes.begin() + at
+                        );
+                    }
+                    recover(cut, floor || copy ? end : prior);
+                }
+            }
+        }
+    }
+}
+
 void cut_tests(std::uint32_t legs)
 {
     auto config = binding_for(legs);
@@ -1279,7 +1420,9 @@ void write_log_media_tests()
 {
     golden_images(1);
     golden_images(2);
-    parallel_io();
+    parallel_io(false);
+    parallel_io(true);
+    parallel_io(true, true);
     mirror_reuse();
     release_index();
     limits();
@@ -1299,5 +1442,10 @@ void write_log_cut_tests()
 {
     cut_tests(1);
     cut_tests(2);
+    for (bool staged : {false, true})
+    {
+        sector_cuts(1, staged);
+        sector_cuts(2, staged);
+    }
 }
 } // namespace tau::shora::test

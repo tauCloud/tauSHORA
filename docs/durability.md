@@ -129,6 +129,17 @@ protected log on each supplied leg. Replay checks base bytes needed
 by partial updates. Recovery still reads metadata proportional to the
 graph and log bytes proportional to the backlog.
 
+For a [bound log commit](rfcs/0047-durable-write-back-log.md#why-both-heads-are-written),
+persist the entire body on every leg before head A, and A everywhere
+before B. A single range FUA can cover a complete body. Multiple ranges
+require a flush. The writer may submit sealed ranges of an independent
+prefix early. No range containing a native reference can precede its
+array barrier. Unpublished bytes beyond the elected end are ignored.
+A successful sync waits for B on every leg. Ordinary
+commits rely on honest persistence completions and stable, exclusive
+media. A silently dropped write can first surface at replay or when
+reading an image. Damage to a published chain fails assembly.
+
 The validated name index, free-word summaries and subtree allocation
 counts are volatile. During installation the visible log edits hide
 every changed base name and inode. A brief index switch can precede

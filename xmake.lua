@@ -82,6 +82,11 @@ if has_config("shorafs") then
         add_packages("pkgconfig::fuse3")
         add_links("pthread")
     if has_config("tests") then
+        target("shorafs_stress")
+            set_default(false)
+            set_kind("binary")
+            add_files("tests/integration/shorafs-stress.cpp")
+            add_links("pthread")
         target("shorafs_dispatch")
             set_default(false)
             set_kind("binary")
@@ -90,7 +95,9 @@ if has_config("shorafs") then
             add_deps("tau_shora")
             add_packages("pkgconfig::fuse3")
             add_links("pthread")
-            add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount", "-Wl,--wrap=fsync",
+            add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount",
+                        "-Wl,--wrap=fuse_session_process_buf", "-Wl,--wrap=fsync",
+                        "-Wl,--wrap=pthread_mutex_lock", "-Wl,--wrap=pthread_mutex_unlock",
                         "-Wl,--wrap=pread", "-Wl,--wrap=pwrite", "-Wl,--wrap=pwritev2", {force = true})
     end
 end
@@ -377,6 +384,16 @@ if has_config("tests") then
         add_files("tests/integration/shorafs-logged.cpp")
         add_deps("tau_shora")
         add_links("pthread")
+    if is_plat("linux") then
+        target("shora_test_block_log")
+            set_kind("binary")
+            set_default(false)
+            add_files("tests/integration/shorafs-block-log.cpp")
+            add_deps("tau_shora")
+            add_links("pthread")
+            add_ldflags("-Wl,--wrap=lstat", "-Wl,--wrap=fstat", "-Wl,--wrap=ioctl", "-Wl,--wrap=pwritev2",
+                        {force = true})
+    end
     target("shora_tests")
         set_kind("binary")
         add_files("tests/main.cpp")

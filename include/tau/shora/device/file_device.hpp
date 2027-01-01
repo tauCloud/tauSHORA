@@ -6,8 +6,8 @@
 
 namespace tau::shora
 {
-// A real persistent regular-file adapter. Physical block-device initialization
-// is deliberately a separate adapter with its own geometry/scratch checks.
+// Ordinary create/open accept only regular files. Only the log entry
+// points can claim an exclusive, dedicated Linux block namespace.
 class file_device final
     : public storage_device
     , public direct_access
@@ -17,6 +17,9 @@ public:
     static constexpr std::uint64_t data_offset = 2 * header_size;
     static std::shared_ptr<file_device> create(const std::string& path, std::uint64_t bytes);
     static std::shared_ptr<file_device> open(const std::string& path, bool writable = false);
+    static std::shared_ptr<file_device> open_log(const std::string& path, bool writable, bool direct = false);
+    static void initialize_block_log(const std::string& path, std::uint64_t bytes);
+    static std::shared_ptr<file_device> create_allocated_log(const std::string& path, std::uint64_t bytes);
     ~file_device() override;
 
     const std::string& identity() const override
@@ -40,6 +43,13 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> data) override;
     void flush() override;
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
+
+    bool independent_member_io() const override
+    {
+        return log_;
+    }
+
     // For managed writes only. All descriptor writes must report end_write.
     void flush_adjacent();
     void flush_data(bool merge, bool probe, flush_sample* sample);
@@ -78,7 +88,7 @@ public:
 
     std::uint32_t alignment() const override
     {
-        return 1;
+        return alignment_;
     }
 
     std::uint32_t write_band(std::uint64_t /*offset*/) const override
@@ -136,6 +146,8 @@ private:
     std::uint64_t size_;
     bool writable_;
     int owner_pid_;
+    bool log_ = false;
+    std::uint32_t alignment_ = 1, physical_ = 0;
     std::atomic<std::uint64_t> flushes_started_{0}, flushes_completed_{0}, newest_completed_{0};
     std::atomic<std::uint64_t> range_writes_{0};
     struct writeback_worker;

@@ -52,8 +52,24 @@ shora fs log-detach data log-a log-b a b c d
 shora fs fsck data a b c d
 ```
 
-Use new regular files on separate storage. The size is in bytes,
-excluding the file adapter headers, with a media minimum of 24576.
+Use separate storage. The size is in bytes, excluding two 4096-byte
+adapter labels, with a media minimum of 24576. Regular files default
+to sparse and buffered. `shora fs log-create --preallocate log-a BYTES`
+allocates, writes and flushes all blocks before bind. Use `--log-direct`
+at mount or check for direct file I/O on Linux. This requires all file
+legs to report compatible [direct I/O alignment](https://man7.org/linux/man-pages/man2/statx.2.html)
+and no holes. Keep written extents stable. Filesystem metadata commits
+are still possible. See [file timings](shorafs-foreground.md).
+
+On Linux, `shora fs log-create --block DEVICE BYTES` **writes labels**
+to a dedicated block device or partition. Use only blank, unmounted
+storage reserved for the log. Give the actual device node, a multiple
+of 4096 bytes and space for both labels in addition. Initialization
+requires an exclusive open, aligned device and zeros throughout that
+range. Supply the same path in place of the file for all later commands.
+Block legs always use direct I/O and enforce physical alignment.
+The adapter has only been tested on simulated geometry.
+
 A writable mount also needs room for an unaligned 4 KiB request and
 its reserved copy. The small ring test uses 131072 bytes. For one leg
 pass `--single log-a` to bind, repair and detach, and `--write-log log-a` to

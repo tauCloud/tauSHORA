@@ -31,13 +31,13 @@ logged_index_cache worker_cache(logged_index_cache cache)
     return cache;
 }
 
-write_log::devices open_logs(const std::vector<std::string>& paths, bool writable)
+write_log::devices open_logs(const std::vector<std::string>& paths, bool writable, bool direct)
 {
     require(!paths.empty() && paths.size() <= 2, errc::invalid, "expected one or two --write-log files");
     write_log::devices logs{};
     for (std::size_t i = 0; i < paths.size(); ++i)
     {
-        logs[i] = file_device::open(paths[i], writable);
+        logs[i] = file_device::open_log(paths[i], writable, direct);
     }
     return logs;
 }
@@ -50,9 +50,10 @@ logged_mount::logged_mount(
     bool writable,
     std::size_t cache_bytes,
     bool automatic,
-    logged_index_cache cache
+    logged_index_cache cache,
+    bool direct
 )
-    : logged_mount(members, volume, open_logs(legs, writable), writable, cache_bytes, automatic, cache)
+    : logged_mount(members, volume, open_logs(legs, writable, direct), writable, cache_bytes, automatic, cache)
 {
 }
 
@@ -81,7 +82,7 @@ logged_mount::logged_mount(
 {
     if (writable)
     {
-        session_.enable_pipeline(mutex_);
+        session_.enable_pipeline(mutex_, io::backend::threads, yield_receiver);
     }
 }
 
@@ -218,10 +219,22 @@ byte_buffer logged_mount::read(std::uint64_t ino, std::uint64_t offset, std::siz
     return cache_.read(source, offset, std::min(length, source.size - offset));
 }
 
-void logged_mount::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered)
+void logged_mount::write(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::span<const std::uint8_t> bytes,
+    bool buffered,
+    const write_log::prepared_page* prepared
+)
 {
     cache_.invalidate(ino);
-    session_.write(ino, offset, bytes, buffered);
+#if defined(TAU_SHORA_DISPATCH)
+    if (bytes.size() > 65536)
+    {
+        park_at_unlock(mutex_, "SHORAFS_TEST_SUBMIT");
+    }
+#endif
+    session_.write(ino, offset, bytes, buffered, prepared);
 }
 
 void logged_mount::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)
@@ -445,6 +458,7 @@ bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collect
         ++waiting_;
         ++fs_.retries_;
         fs_.wake_.notify_all();
+        yield_receiver();
         fs_.wake_.wait(guard, [&] { return turns_ != before; });
         resumed();
         if (failure_)
@@ -499,7 +513,11 @@ bool log_maintenance::retry_append(std::unique_lock<std::mutex>& guard, std::uin
         {
             ++fs_.retries_;
         }
-        fs_.wake_.wait(guard, [&] { return failure_ || self == refused_.begin(); });
+        if (self != refused_.begin() && !failure_)
+        {
+            yield_receiver();
+            fs_.wake_.wait(guard, [&] { return failure_ || self == refused_.begin(); });
+        }
         if (failure_)
         {
             std::rethrow_exception(failure_);
@@ -518,13 +536,13 @@ bool log_maintenance::retry_append(std::unique_lock<std::mutex>& guard, std::uin
     return progress;
 }
 
-std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
+std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write, bool observe)
 {
     trace_wait("guard");
-    auto lock = write ? fs_.group_.acquire(fs_.mutex_, fs_.session_) : std::unique_lock(fs_.mutex_);
-    if (!write)
+    auto lock = write ? fs_.group_.acquire(fs_.mutex_, fs_.session_) : fs_.group_.enter(fs_.mutex_);
+    if (!write && !observe)
     {
-        fs_.require_live();
+        fs_.session_.stats();
     }
     trace_wait("locked");
     if (write && fs_.writable() && !failure_)
@@ -537,6 +555,11 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
             if (delay)
             {
                 const auto turn = turns_;
+                yield_receiver();
+                trace_wait("pace");
+#if defined(TAU_SHORA_DISPATCH)
+                park_at_unlock(fs_.mutex_, "SHORAFS_TEST_PACE");
+#endif
                 fs_.wake_.wait_for(lock, std::chrono::nanoseconds(delay), [&] { return turns_ != turn || failure_; });
                 fs_.profile_.pacing.add(monotonic_ns() - now);
             }
@@ -546,10 +569,19 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
     {
         // Retirement can publish credits just before off-lock reader
         // destruction. Leave these for requests already waiting.
-        fs_.wake_.wait(
-            lock,
-            [&] { return !resuming_ && (!waiting_ || !fs_.serving_ || fs_.session_.stats().applied == started_); }
-        );
+        const auto ready = [&]
+        { return !resuming_ && (!waiting_ || !fs_.serving_ || fs_.session_.stats().applied == started_); };
+        if (!ready())
+        {
+            yield_receiver();
+            fs_.wake_.wait(lock, ready);
+        }
+    }
+    // A submission can begin while a callback is asleep in pacing
+    // or waiting for retirement. Resolve handles only after it lands.
+    if (!observe)
+    {
+        fs_.wait_for_submission();
     }
     trace_wait("ready");
     if (failure_)
@@ -577,12 +609,14 @@ auto log_maintenance::next_turn() const -> clock::time_point
 // interval. Reads can queue repairs. Only an earlier deadline needs a wake.
 void log_maintenance::reschedule()
 {
-    if (!fs_.serving_ && fs_.writable() && !failure_ && deadline_ != clock::time_point::min())
+    if (!fs_.serving_ && fs_.writable() && !failure_ && deadline_ != clock::time_point::min()
+        && !fs_.session_.submitting())
     {
         const auto next = next_turn();
         if (next < deadline_)
         {
             deadline_ = next;
+            trace_wait("schedule");
             fs_.wake_.notify_all();
         }
     }
@@ -590,6 +624,9 @@ void log_maintenance::reschedule()
 
 void log_maintenance::run(std::stop_token stop)
 {
+#if defined(TAU_SHORA_DISPATCH)
+    trace_installer(fs_.mutex_);
+#endif
     std::uint64_t previous = 0;
     std::uint64_t previous_ms = 0;
     drive_load load;
@@ -678,7 +715,7 @@ void log_maintenance::run(std::stop_token stop)
                 lock,
                 budget,
                 waiting_ != 0,
-                {},
+                [this, slice = 0U]() mutable { fs_.group_.between_slices(++slice); },
                 fs_.interruptible_ ? stop : std::stop_token{},
                 start
             );

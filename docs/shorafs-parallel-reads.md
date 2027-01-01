@@ -63,6 +63,14 @@ the guard. File-cache hits, dirty pages, holes and bytes beyond the
 base file need no base data fill. An unaligned request can touch two pages.
 A packed checksum interval can span several shards.
 
+On either writable or read-only log mounts a whole aligned inline
+page can hold an immutable image across unlock. On a miss the callback
+reads the aligned log range and tries the other leg on error or CRC
+mismatch. After reacquiring the guard it checks the current mapping,
+LSN and absolute byte position before accepting either data or failure.
+A stale result falls back to the current view. The reply copies from
+the held image outside the guard.
+
 The daemon probes the live extent path, the file proof chain and the
 native checksums under the guard. On a missing clean page it saves the
 member handles, address, generation, CRC and radix path. The callback
@@ -209,8 +217,9 @@ With 1 MiB requests at depth 16 the test read 256 MiB in 140
 commands, split 37, 37, 33 and 33 across the four members.
 
 The test holds a member read across 32 individually synced 4 KiB
-overwrites. They issued 194 writes (1,056,768 bytes, 128 FUA) and 64
-flushes across two log legs. No foreground write needed HDD I/O.
+overwrites. With 512-byte frames they issued 194 writes (368,640 bytes,
+190 FUA) and two flushes across two log legs. Only the first body included
+a segment header. No foreground write needed HDD I/O.
 
 The test also covers shifted long runs and short runs crossing two
 shards, including the next page of each interval.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "log_loop.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -105,6 +107,7 @@ class fair_requests
             {
                 // Never call libfuse under the queue mutex. Polling avoids
                 // storing a callback pointer beyond this request's lifetime.
+                yield_receiver();
                 if (ready.wait_for(lock, poll) == std::cv_status::timeout)
                 {
                     lock.unlock();

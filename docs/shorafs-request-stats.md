@@ -88,13 +88,19 @@ between logged metadata reads. A hint can fail or become stale.
 The callback then enters the queue again for an ordinary validated read.
 The hint count measures attempts, including those that produced no hit.
 
+On logged mounts the first admission interval includes preparation of
+an aligned page. Hint time also covers unlocked inline log fetches and
+resident image validation. For replies sent after dropping the guard
+the last timestamp precedes that unlock. Include client timings when
+measuring through reply delivery.
+
 ## Time inside a callback
 
 Use `--path-stats` in place of `--request-stats` for diagnostic runs.
 It includes the same lifetime counters and `requests begin` windows.
 The unmount report also includes `request_OP_count`, `request_OP_wait_ns`
 and `request_OP_hold_ns` for lookup, getattr, setattr, create (including
-regular mknod), open, release, rename and unlink. Wait includes enrollment.
+regular mknod), open, release, rename, unlink and statfs. Wait includes enrollment.
 Writable mounts add `inline_tails` (indexed tail writes installed at
 admission), `journal_transactions`, `commit_hard_bytes`,
 `stripe_member_reads` and `stripe_cache_hits`. The last two are lifetime

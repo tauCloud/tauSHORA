@@ -3,38 +3,37 @@
 
 namespace tau::shora
 {
-namespace
-{
 // The caller owns the request mutex, including on exceptional return.
 template <class F>
-void outside(std::mutex* mutex, F work)
+void logged_session::state::outside(F work)
 {
-    if (!mutex)
+    if (!request_mutex)
     {
         work();
         return;
     }
-    mutex->unlock();
+    before_wait();
+    request_mutex->unlock();
     try
     {
         work();
     }
     catch (...)
     {
-        mutex->lock();
+        request_mutex->lock();
         throw;
     }
-    mutex->lock();
+    request_mutex->lock();
 }
-} // namespace
 
-void logged_session::enable_pipeline(std::mutex& guard, io::backend backend)
+void logged_session::enable_pipeline(std::mutex& guard, io::backend backend, void (*handoff)())
 {
     auto& s = *state_;
     s.writable();
     require(!s.request_mutex && !s.pending_data, errc::invalid, "active log pipeline");
     s.array->store_.set_io(std::make_shared<io::engine>(backend));
     s.request_mutex = &guard;
+    s.handoff = handoff;
     s.folding = s.array->journal_layout().epoch != s.array->store_.sequence();
 }
 
@@ -245,7 +244,6 @@ void logged_session::state::append_direct(const transaction& tx, std::span<const
     try
     {
         outside(
-            request_mutex,
             [&]
             {
                 if (!request_mutex && !pending_data && array->journal_layout().epoch != array->store_.sequence())
@@ -361,7 +359,6 @@ void logged_session::state::settle_direct()
 {
     valid(request_mutex && busy);
     outside(
-        request_mutex,
         [&]
         {
             array->submit_staged(UINT64_MAX, nullptr);
@@ -370,7 +367,7 @@ void logged_session::state::settle_direct()
             }
         }
     );
-    submitted.wait(*request_mutex, [&] { return failed || !landing; });
+    await_submission([&] { return failed || !landing; });
     live();
 }
 
@@ -389,7 +386,6 @@ void logged_session::state::progress_direct()
     try
     {
         outside(
-            request_mutex,
             [&]
             {
                 while (array->progress(true))

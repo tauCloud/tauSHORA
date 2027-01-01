@@ -473,6 +473,8 @@ void image_refill()
         auto both = first;
         both.insert(both.end(), second.begin(), second.end());
         fs.write(2, 0, both);
+        auto pending = fs.prepare_image(2, 0);
+        check(pending.has_value() && !fs.prepare_image(2, 1), "prepare only whole aligned images");
         fs.sync();
         for (unsigned i = 2; i < 70; ++i)
         {
@@ -486,6 +488,9 @@ void image_refill()
         log->fail_reads = true;
         check(fs.read(2, 4_KiB, 4_KiB) == second, "did not retry unreadable log");
         log->fail_reads = false;
+        pending->fetch();
+        const auto held = pending->finish();
+        check(held && *held == first, "recycling a committed slot changed a pending read");
         fs.sync();
     }
     {
@@ -497,8 +502,13 @@ void image_refill()
             check(fs.read(2, 0, 4_KiB) == first, "lost hot image");
         }
         check(log->reads == before + 68, "did not retain recently read page");
+        check(fs.read(2, 4_KiB, 4_KiB) == second, "refill before partial overwrite");
+        auto old = fs.prepare_image(2, 4_KiB);
+        check(old.has_value(), "expected resident image");
         fs.write(2, 4_KiB + 77, byte_buffer{46});
         fs.sync();
+        old->fetch();
+        check(!old->finish(), "stale image after partial overwrite");
     }
     {
         session fs(disk.members(), "vol", logs, mode::writable);
@@ -1485,7 +1495,7 @@ void mixed_writes()
     std::size_t heads = 0;
     for (const auto& event : std::span(trace).subspan(first))
     {
-        heads += event.starts_with("log-0:fua:");
+        heads += event.starts_with("log-0:fua:") && std::stoull(event.substr(10)) < 8192;
         data += event.ends_with(":advance-wp");
         writes += event.starts_with("disk-")
                   && (event.find(":write:") != std::string::npos || event.find(":fua:") != std::string::npos);

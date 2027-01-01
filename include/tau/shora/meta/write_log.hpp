@@ -86,6 +86,19 @@ enum class item_type : std::uint32_t
     page
 };
 
+// Copy from a callback buffer before entering the sequencer. Only
+// immutable, owned pages can carry a checksum across admission retries.
+struct prepared_page
+{
+    const std::shared_ptr<const byte_buffer> bytes;
+    const std::uint32_t checksum;
+
+    const std::uint64_t inode, offset;
+    const std::array<std::uint8_t, 24> prefix;
+
+    prepared_page(std::span<const std::uint8_t> source, std::uint64_t ino, std::uint64_t at);
+};
+
 // Metadata stays opaque to the media layer. A page carries exactly 4 KiB and
 // its logical identity. Only page items use the fields after bytes.
 struct item
@@ -96,6 +109,7 @@ struct item
     // Set by the decoder for visitors. Never trusted on append.
     std::uint32_t checksum = 0;
     std::uint64_t position = 0;
+    const prepared_page* prepared = nullptr;
 };
 
 struct inspection
@@ -159,6 +173,9 @@ public:
     // One caller-defined group. Admission copies the items and reserves all
     // ring bytes. A clean refusal leaves earlier appends committable.
     anchor append(operation type, std::span<const item> items);
+    // Submit immutable body ranges ahead of the commit flush. Only
+    // call when all records in the group have no native dependency.
+    void stage_body();
     anchor commit();
 
     // The caller certifies that the base through this committed point is
@@ -176,6 +193,8 @@ private:
     head head_;
     anchor visible_;
     std::vector<byte_buffer> pending_;
+    std::size_t staged_ = 0;
+    std::uint64_t staged_bytes_ = 0;
     // One entry per frame above F, including pending appends. Each
     // occupies at least one alignment unit, even after a short release.
     std::deque<std::pair<anchor, digest>> retained_;

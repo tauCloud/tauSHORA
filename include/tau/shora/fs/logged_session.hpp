@@ -99,9 +99,49 @@ public:
     // Before sharing the session, register the request mutex held by
     // callers. Native submissions and ticket progress can then drop it.
     // Use inline_only with a shared, deterministic power-cut scheduler.
-    void enable_pipeline(std::mutex& guard, io::backend backend = io::backend::threads);
-    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered = false);
+    // The optional nonblocking hook releases the caller's receive turn
+    // before sleeping on a submission or dropping the guard for I/O.
+    void enable_pipeline(std::mutex& guard, io::backend backend = io::backend::threads, void (*handoff)() = nullptr);
+    void write(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::span<const std::uint8_t> bytes,
+        bool buffered = false,
+        const write_log::prepared_page* prepared = nullptr
+    );
+
+    // Prepare and finish under the request guard. Fetch outside it.
+    // A ticket cannot outlive the session. Empty completion means retry
+    // through the current visible file, even if the old fetch failed.
+    class image_read
+    {
+        friend class logged_session;
+        const logged_session* owner_;
+        std::uint64_t ino_ = 0, offset_ = 0, position_ = 0, lsn_ = 0;
+        std::uint32_t crc_ = 0;
+        std::shared_ptr<const byte_buffer> bytes_;
+
+        explicit image_read(const logged_session& owner)
+            : owner_(&owner)
+        {
+        }
+
+    public:
+        bool resident() const
+        {
+            return bytes_ != nullptr;
+        }
+
+        void fetch();
+        std::shared_ptr<const byte_buffer> finish() const;
+    };
+
+    std::optional<image_read> prepare_image(std::uint64_t ino, std::uint64_t offset) const;
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
+    // Check the fence without waiting for an in-flight native submission.
+    // Only published metadata and inline images can be observed meanwhile.
+    void check_health() const;
+    bool submitting() const;
     void sync();
 
     // A native barrier or a trial edit can release the append queue

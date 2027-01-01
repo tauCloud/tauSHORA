@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <thread>
@@ -16,6 +17,8 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #endif
 #include <sys/uio.h>
@@ -61,6 +64,32 @@ std::string io_error(const char* operation)
     return std::string(operation) + ": " + std::strerror(errno);
 }
 
+// The codec owns byte vectors. Only direct log handles need an aligned
+// transfer buffer. Its lifetime ends with the synchronous syscall.
+struct transfer
+{
+    std::unique_ptr<void, decltype(&std::free)> storage{nullptr, std::free};
+
+    std::span<std::uint8_t> allocate(std::size_t length)
+    {
+        void* ptr = nullptr;
+        require(::posix_memalign(&ptr, 4096, length) == 0, errc::resource, "log transfer buffer");
+        storage.reset(ptr);
+        return {static_cast<std::uint8_t*>(ptr), length};
+    }
+
+    std::span<const std::uint8_t> prepare(std::uint32_t alignment, std::span<const std::uint8_t> bytes)
+    {
+        if (alignment == 1)
+        {
+            return bytes;
+        }
+        auto data = allocate(bytes.size());
+        std::ranges::copy(bytes, data.begin());
+        return data;
+    }
+};
+
 void read_all(int fd, std::uint64_t offset, std::span<std::uint8_t> buffer)
 {
     while (!buffer.empty())
@@ -101,7 +130,7 @@ void persist(int fd)
     require(result == 0, errc::io, io_error("fsync"));
 }
 
-void lock_file(int fd, bool writable)
+void lock_file(int fd, bool writable, bool block = false)
 {
     require(
         ::flock(fd, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0,
@@ -109,6 +138,11 @@ void lock_file(int fd, bool writable)
         "device file is already in use"
     );
     struct stat st{};
+    if (block)
+    {
+        require(::fstat(fd, &st) == 0 && S_ISBLK(st.st_mode), errc::invalid, "expected a block log");
+        return;
+    }
     require(::fstat(fd, &st) == 0 && S_ISREG(st.st_mode), errc::invalid, "file adapter requires a regular file");
     require(st.st_nlink == 1, errc::invalid, "hard-linked device files are not supported");
 }
@@ -149,6 +183,36 @@ std::optional<std::pair<std::string, std::uint64_t>> read_header(int fd, std::ui
     {
         return {};
     }
+}
+
+struct geometry
+{
+    std::uint64_t size = 0;
+    std::uint32_t logical = 0, physical = 0;
+};
+
+geometry block_geometry(int fd)
+{
+#ifdef __linux__
+    geometry g;
+    int offset = 0;
+    require(
+        ::ioctl(fd, BLKGETSIZE64, &g.size) == 0 && ::ioctl(fd, BLKSSZGET, &g.logical) == 0
+            && ::ioctl(fd, BLKPBSZGET, &g.physical) == 0 && ::ioctl(fd, BLKALIGNOFF, &offset) == 0,
+        errc::io,
+        "cannot query log device"
+    );
+    require(offset == 0, errc::unsupported, "misaligned log device");
+    require(
+        (g.logical == 512 || g.logical == 4096) && g.physical >= g.logical && 4096 % g.physical == 0,
+        errc::unsupported,
+        "unsupported log sector size"
+    );
+    return g;
+#else
+    (void)fd;
+    throw error(errc::unsupported, "block logs require Linux");
+#endif
 }
 } // namespace
 
@@ -229,6 +293,110 @@ std::shared_ptr<file_device> file_device::open(const std::string& path, bool wri
         "device file length differs from bootstrap"
     );
     return std::shared_ptr<file_device>(new file_device(file.release(), id, bytes, writable));
+}
+
+std::shared_ptr<file_device> file_device::create_allocated_log(const std::string& path, std::uint64_t bytes)
+{
+    auto log = create(path, bytes);
+    require(
+        ::posix_fallocate(log->fd_, data_offset, static_cast<off_t>(bytes)) == 0,
+        errc::io,
+        "log allocation failed"
+    );
+    // Unwritten extents still need a metadata transaction on first use.
+    const byte_buffer zeros(member_transfer);
+    for (std::uint64_t offset = 0; offset < bytes; offset += zeros.size())
+    {
+        log->write(offset, std::span(zeros).first(std::min(bytes - offset, zeros.size())));
+    }
+    log->flush();
+    return log;
+}
+
+void file_device::initialize_block_log(const std::string& path, std::uint64_t bytes)
+{
+    require(bytes >= 4096 && bytes <= max_size && bytes % 4096 == 0, errc::bounds, "invalid block log size");
+    owned_fd file{::open(path.c_str(), O_RDWR | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)};
+    require(file.fd >= 0, errc::io, "cannot exclusively open block log");
+    lock_file(file.fd, true, true);
+    const auto g = block_geometry(file.fd);
+    require(g.size >= bytes + data_offset, errc::bounds, "short log device");
+    byte_buffer scratch(member_transfer);
+    for (std::uint64_t offset = 0; offset < bytes + data_offset; offset += scratch.size())
+    {
+        const auto data = std::span(scratch).first(std::min(bytes + data_offset - offset, scratch.size()));
+        read_all(file.fd, offset, data);
+        require(std::ranges::all_of(data, [](auto b) { return !b; }), errc::invalid, "block log range is not blank");
+    }
+    const auto record = header(random_uuid(), bytes);
+    for (auto offset : {std::uint64_t{0}, header_size})
+    {
+        write_all(file.fd, offset, record);
+        persist(file.fd);
+    }
+}
+
+std::shared_ptr<file_device> file_device::open_log(const std::string& path, bool writable, bool direct)
+{
+    struct stat st{};
+    require(::lstat(path.c_str(), &st) == 0, errc::io, "missing log path");
+    std::shared_ptr<file_device> result;
+    std::uint32_t unit = 1;
+    if (S_ISBLK(st.st_mode))
+    {
+        owned_fd file{::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_EXCL | O_NOFOLLOW | O_CLOEXEC)};
+        require(file.fd >= 0, errc::io, "cannot exclusively open block log");
+        lock_file(file.fd, writable, true);
+        const auto g = block_geometry(file.fd);
+        const auto first = read_header(file.fd, 0);
+        const auto second = read_header(file.fd, header_size);
+        require(!first || !second || first == second, errc::corrupt, "conflicting block log labels");
+        const auto& [id, size] = first ? *first : require_value(second, errc::corrupt, "missing block log labels");
+        require(size % 4096 == 0 && size + data_offset <= g.size, errc::corrupt, "short block log");
+        result.reset(new file_device(file.release(), id, size, writable));
+        result->physical_ = g.physical;
+        unit = g.physical;
+    }
+    else
+    {
+        result = open(path, writable);
+        if (direct)
+        {
+#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(SEEK_HOLE)
+            struct statx info{};
+            const auto fd = result->fd_;
+            require(
+                ::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 && (info.stx_mask & STATX_DIOALIGN)
+                    && info.stx_dio_mem_align && info.stx_dio_offset_align && 4096 % info.stx_dio_mem_align == 0
+                    && 4096 % info.stx_dio_offset_align == 0,
+                errc::unsupported,
+                "unknown direct log alignment"
+            );
+            require(
+                ::lseek(fd, data_offset, SEEK_HOLE) == static_cast<off_t>(data_offset + result->size_),
+                errc::invalid,
+                "direct log needs fully written extents"
+            );
+            // The bounce buffer satisfies memory alignment independently.
+            unit = info.stx_dio_offset_align;
+#else
+            throw error(errc::unsupported, "direct log files require Linux DIO alignment reporting");
+#endif
+        }
+    }
+#ifdef __linux__
+    if (unit > 1)
+    {
+        const auto fd = result->fd_;
+        const auto flags = ::fcntl(fd, F_GETFL);
+        require(flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_DIRECT) == 0, errc::io, "cannot enable direct log I/O");
+        result->alignment_ = unit;
+    }
+#else
+    (void)unit;
+#endif
+    result->log_ = true;
+    return result;
 }
 
 namespace
@@ -460,6 +628,10 @@ file_device::file_device(int fd, std::string identity, std::uint64_t size, bool 
 
 std::uint32_t file_device::physical_block_size() const
 {
+    if (physical_)
+    {
+        return physical_;
+    }
 #ifdef __linux__
     struct stat st{};
     if (::fstat(fd_, &st) == 0 && S_ISREG(st.st_mode))
@@ -478,7 +650,8 @@ bool file_device::write_enabled() const
 void file_device::check(std::uint64_t offset, std::size_t length) const
 {
     require(
-        length <= member_transfer && offset <= size_ && length <= size_ - offset,
+        length <= member_transfer && offset <= size_ && length <= size_ - offset
+            && (alignment_ == 1 || (offset % alignment_ == 0 && length % alignment_ == 0)),
         errc::bounds,
         "file device range or transfer limit exceeded"
     );
@@ -488,6 +661,10 @@ bool file_device::is_zero(std::uint64_t offset, std::uint64_t length) const
 {
     require(offset <= size_ && length <= size_ - offset, errc::bounds, "file zero check out of bounds");
 #if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    if (physical_)
+    {
+        return storage_device::is_zero(offset, length);
+    }
     // All file I/O uses explicit offsets. Never skip an allocated extent, even
     // for a partially sparse file. Unsupported queries fall back to reads.
     const auto end = data_offset + offset + length;
@@ -534,6 +711,13 @@ bool file_device::is_zero(std::uint64_t offset, std::uint64_t length) const
 byte_buffer file_device::read(std::uint64_t offset, std::size_t length) const
 {
     check(offset, length);
+    if (alignment_ > 1)
+    {
+        transfer buffer;
+        const auto data = buffer.allocate(length);
+        read_all(fd_, offset + data_offset, data);
+        return {data.begin(), data.end()};
+    }
     byte_buffer result(length);
     read_all(fd_, offset + data_offset, result);
     return result;
@@ -545,7 +729,8 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
     check(offset, data.size());
     try
     {
-        write_all(fd_, offset + data_offset, data);
+        transfer buffer;
+        write_all(fd_, offset + data_offset, buffer.prepare(alignment_, data));
     }
     catch (...)
     {
@@ -556,11 +741,25 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
     end_write(offset, true);
 }
 
+void file_device::write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes)
+{
+    if (log_)
+    {
+        write_data_sync(offset, bytes);
+    }
+    else
+    {
+        write_durable(offset, bytes);
+    }
+}
+
 void file_device::write_data_sync(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
     require(!flush_failed_, errc::io, "an earlier persistence operation failed");
     const auto pos = begin_write(offset, bytes.size());
 #if defined(__linux__) && defined(RWF_DSYNC)
+    transfer buffer;
+    bytes = buffer.prepare(alignment_, bytes);
     iovec part{const_cast<std::uint8_t*>(bytes.data()), bytes.size()};
     ssize_t written = 0;
     do

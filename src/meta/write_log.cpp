@@ -452,6 +452,30 @@ anchor writer::append(operation type, std::span<const item> items)
     return visible_;
 }
 
+void writer::stage_body()
+{
+    require(!failed_, errc::io, "log writer fenced");
+    // encode can still extend the last buffer. A single range retains
+    // its FUA fast path. Issue at most one sealed range per new page.
+    if (verify_writes_ || staged_ + 1 >= pending_.size())
+    {
+        return;
+    }
+    failed_ = true;
+    const auto offset = codec::physical(config_, head_.committed.end + staged_bytes_);
+    const auto& bytes = pending_[staged_];
+    io_->run(
+        [&](storage_device& device, std::uint32_t leg)
+        {
+            require(device.identity() == config_.roster[leg].identity, errc::unavailable, "log device changed");
+            device.write_range(offset, bytes);
+        }
+    );
+    staged_bytes_ += bytes.size();
+    ++staged_;
+    failed_ = false;
+}
+
 void writer::publish(head next)
 {
     next.generation = checked_add(head_.generation, 1);
@@ -478,7 +502,16 @@ void writer::publish(head next)
             [&](storage_device& device, std::uint32_t)
             {
                 auto position = head_.committed.end;
-                for (const auto& bytes : pending_)
+                // A single range FUA covers the whole body, including a
+                // coalesced group. Never use it to order other ranges.
+                if (!verify_writes_ && pending_.size() == 1 && pending_.front().size() <= member_transfer)
+                {
+                    device.write_fua(codec::physical(config_, position), pending_.front());
+                    return;
+                }
+                // The flush covers the staged prefix on this same leg.
+                position += staged_bytes_;
+                for (const auto& bytes : std::span(pending_).subspan(staged_))
                 {
                     device.write_range(codec::physical(config_, position), bytes);
                     position += bytes.size();
@@ -500,6 +533,7 @@ void writer::publish(head next)
     if (next.committed != head_.committed)
     {
         pending_.clear();
+        staged_ = staged_bytes_ = 0;
     }
     head_ = next;
     failed_ = false;

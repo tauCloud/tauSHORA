@@ -99,6 +99,7 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
 
         try:
             request.pid = proc.pid
+            request.pipes = proc.stdout, proc.stdin
             request.receive = receive
             request.reply_ready = lambda: bool(select.select([proc.stdout], [], [], 0)[0])
             yield request
@@ -128,7 +129,9 @@ PLUS, AUTO, WRITEBACK, ATOMIC = 1 << 13, 1 << 14, 1 << 16, 1 << 3
 
 def initialize(send, support=NO_OPEN | NO_OPENDIR):
     offered = PLUS | AUTO | WRITEBACK | ATOMIC | (1 << 5) | support
-    return unpack_from("I", send(26, 0, pack("IIII48x", 7, 38, 1 << 17, offered)), 12)[0]
+    reply = send(26, 0, pack("IIII48x", 7, 38, 1 << 17, offered))
+    send.background = unpack_from("HH", reply, 16)
+    return unpack_from("I", reply, 12)[0]
 
 
 def reclaimed(send, ino):

@@ -3,6 +3,7 @@
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/logged_session.hpp>
 #include "log_group.hpp"
+#include "log_loop.hpp"
 #include "log_policy.hpp"
 
 #include <condition_variable>
@@ -16,6 +17,8 @@ void report_log(std::ostream& out, const fs_log_stats& stats);
 
 #if defined(TAU_SHORA_DISPATCH)
 void trace_wait(const char* event);
+void trace_installer(std::mutex& guard);
+void park_at_unlock(std::mutex& guard, const char* variable);
 #else
 inline void trace_wait(const char*)
 {
@@ -53,7 +56,8 @@ public:
         bool writable,
         std::size_t cache_bytes,
         bool automatic,
-        logged_index_cache cache
+        logged_index_cache cache,
+        bool direct = false
     );
 
     logged_mount(
@@ -89,7 +93,15 @@ public:
 
     void require_live() const
     {
-        session_.stats();
+        session_.check_health();
+    }
+
+    void wait_for_submission() const
+    {
+        if (session_.submitting())
+        {
+            session_.stats();
+        }
     }
 
     static unsigned format_version()
@@ -213,7 +225,19 @@ public:
     }
 
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length);
-    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered);
+
+    auto prepare_image(std::uint64_t ino, std::uint64_t offset) const
+    {
+        return session_.prepare_image(ino, offset);
+    }
+
+    void write(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::span<const std::uint8_t> bytes,
+        bool buffered,
+        const write_log::prepared_page* prepared = nullptr
+    );
     void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);
     void zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size);
     std::size_t copy_range(
@@ -296,7 +320,7 @@ class log_maintenance
 
 public:
     explicit log_maintenance(logged_mount& fs);
-    std::unique_lock<std::mutex> acquire(bool barrier = false, bool write = false);
+    std::unique_lock<std::mutex> acquire(bool barrier = false, bool write = false, bool observe = false);
 
     // Retry at the callback boundary. An intervening edit may
     // change the lookup result, append offset or orphan decision.
@@ -336,6 +360,16 @@ public:
             }
         }
     }
+
+    struct observation
+    {
+        log_maintenance& owner;
+
+        auto acquire()
+        {
+            return owner.acquire(false, false, true);
+        }
+    };
 
     struct write_queue
     {

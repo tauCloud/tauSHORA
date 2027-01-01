@@ -44,7 +44,7 @@ void logged_session::state::fetch(std::span<const dirty* const> batch) const
                 require(crc32c(source) == value->crc, errc::io, "damaged logged page");
                 prepare_images(1);
                 auto slot = std::prev(images.end());
-                slot->bytes.assign(source.begin(), source.end());
+                slot->bytes = std::make_shared<const byte_buffer>(source.begin(), source.end());
                 slot->position = ref.position;
                 ref.slot = slot;
                 images.splice(images.begin(), images, slot);
@@ -79,7 +79,117 @@ const byte_buffer& logged_session::state::load(const dirty& value) const
             fetch(batch);
         }
     }
-    return ref.current()->bytes;
+    return *ref.current()->bytes;
+}
+
+auto logged_session::state::inline_page(std::uint64_t ino, std::uint64_t offset) const -> const dirty*
+{
+    check_health();
+    const auto node = nodes.find(ino);
+    if (node == nodes.end() || offset % page || offset >= node->second.info.size
+        || node->second.info.size - offset < page)
+    {
+        return nullptr;
+    }
+    const auto it = node->second.pages.find(offset);
+    return it == node->second.pages.end() || it->second.direct ? nullptr : &it->second;
+}
+
+// A slot can be recycled and a physical segment can wrap during the
+// read. Retain only immutable bytes or an absolute address and CRC.
+auto logged_session::prepare_image(std::uint64_t ino, std::uint64_t offset) const -> std::optional<image_read>
+{
+    const auto& s = *state_;
+    const auto* value = s.inline_page(ino, offset);
+    if (!value)
+    {
+        return {};
+    }
+    const auto& ref = std::get<state::location>(value->data);
+    image_read read(*this);
+    read.ino_ = ino;
+    read.offset_ = offset;
+    read.lsn_ = value->lsn;
+    read.crc_ = value->crc;
+    read.position_ = ref.position;
+    if (ref.resident())
+    {
+        read.bytes_ = ref.current()->bytes;
+    }
+    else if (
+        (s.writer && value->lsn > s.space.committed)
+        || std::ranges::any_of(s.logs, [](const auto& leg) { return leg && !leg->concurrent_reads(); })
+    )
+    {
+        return {};
+    }
+    return read;
+}
+
+void logged_session::image_read::fetch()
+{
+    if (bytes_)
+    {
+        if (crc32c(*bytes_) != crc_)
+        {
+            bytes_.reset();
+        }
+        return;
+    }
+    // Binding and log handles are immutable for the life of a session.
+    const auto& s = *owner_->state_;
+    const auto unit = s.config.alignment;
+    const auto first = position_ / unit * unit;
+    const auto length = page + (first == position_ ? 0 : unit);
+    for (const auto& log : s.logs)
+    {
+        if (!log)
+        {
+            continue;
+        }
+        try
+        {
+            const auto bytes = wl::format_v3::read_exact(*log, wl::format_v3::physical(s.config, first), length);
+            const auto source = std::span(bytes).subspan(position_ - first, page);
+            if (crc32c(source) == crc_)
+            {
+                bytes_ = std::make_shared<const byte_buffer>(source.begin(), source.end());
+                return;
+            }
+        }
+        catch (const error&)
+        {
+            continue;
+        }
+    }
+}
+
+std::shared_ptr<const byte_buffer> logged_session::image_read::finish() const
+{
+    const auto& s = *owner_->state_;
+    const auto* value = s.inline_page(ino_, offset_);
+    if (!value || value->lsn != lsn_ || std::get<state::location>(value->data).position != position_)
+    {
+        return {};
+    }
+    if (!bytes_)
+    {
+        s.failed = true;
+        throw error(errc::io, "no verified logged page");
+    }
+    if (!s.writer || lsn_ <= s.space.committed)
+    {
+        const auto& ref = std::get<state::location>(value->data);
+        if (!ref.resident())
+        {
+            s.prepare_images(1);
+            auto slot = std::prev(s.images.end());
+            *slot = {position_, bytes_};
+            ref.slot = slot;
+        }
+        s.images.splice(s.images.begin(), s.images, ref.current());
+    }
+    return bytes_;
 }
 
 // The installer already scans the whole frozen prefix sequentially.

@@ -1,10 +1,37 @@
 #include "write_log_format.hpp"
 
+#include <tau/shora/base/byte_io.hpp>
 #include "write_log_hash.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <future>
+
+namespace tau::shora::write_log
+{
+prepared_page::prepared_page(std::span<const std::uint8_t> source, std::uint64_t ino, std::uint64_t at)
+    : bytes(std::make_shared<const byte_buffer>(source.begin(), source.end()))
+    , checksum(crc32c(*bytes))
+    , inode(ino)
+    , offset(at)
+    , prefix(
+          [&]
+          {
+              std::array<std::uint8_t, 24> result{};
+              byte_writer out(result);
+              require(
+                  out.u32(static_cast<std::uint32_t>(item_type::page)) && out.u32(block_bytes + 36) && out.u64(ino)
+                      && out.u64(at),
+                  errc::bounds,
+                  "page item header"
+              );
+              return result;
+          }()
+      )
+{
+    require(source.size() == block_bytes, errc::invalid, "expected a whole log page");
+}
+} // namespace tau::shora::write_log
 
 namespace tau::shora::write_log::format_v3
 {
@@ -230,18 +257,31 @@ void check_item(operation type, const item& value, std::uint64_t lsn, errc failu
 void put_item(encoder& e, encoder& headers, const item& value)
 {
     auto start = e.bytes.size();
-    e.u32(static_cast<std::uint32_t>(value.type));
-    auto page = value.type == item_type::page;
-    e.u32(static_cast<std::uint32_t>(value.bytes.size()) + (page ? 36 : 0));
+    const auto* image = value.prepared;
+    const bool page = value.type == item_type::page;
+    // O_APPEND and retries can change the resolved file offset.
+    if (page && image && image->inode == value.inode && image->offset == value.offset)
+    {
+        put(e, image->prefix);
+    }
+    else
+    {
+        e.u32(static_cast<std::uint32_t>(value.type));
+        e.u32(static_cast<std::uint32_t>(value.bytes.size()) + (page ? 36 : 0));
+        if (page)
+        {
+            e.u64(value.inode);
+            e.u64(value.offset);
+        }
+    }
     if (page)
     {
-        e.u64(value.inode);
-        e.u64(value.offset);
         e.u64(value.user_lsn);
         e.u64(value.dirty_since);
     }
     put(headers, bytes(e.bytes).subspan(start));
-    auto sum = crc32c(value.bytes);
+    const auto sum =
+        image && page && image->bytes->data() == value.bytes.data() ? image->checksum : crc32c(value.bytes);
     headers.u32(sum);
     if (page)
     {
@@ -625,7 +665,7 @@ anchor encode(
     encoder headers;
     headers.bytes.reserve(44 * items.size());
 
-    // Adjacent small frames share the body write and its readback. Never
+    // Adjacent small frames share the body transfer. Never
     // join across a segment. Reserve before borrowing the previous buffer.
     constexpr auto batch = 128_KiB;
     const bool join = !starts_segment && !pending.empty() && pending.back().size() + length <= batch;

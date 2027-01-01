@@ -30,6 +30,7 @@ enum class request_op
     release,
     rename,
     unlink,
+    statfs,
     other
 };
 
@@ -209,8 +210,8 @@ class request_stats
         std::uint64_t count = 0, wait = 0, hold = 0;
     };
 
-    static constexpr std::array<std::string_view, 8>
-        names{"lookup", "getattr", "setattr", "create", "open", "release", "rename", "unlink"};
+    static constexpr std::array<std::string_view, 9>
+        names{"lookup", "getattr", "setattr", "create", "open", "release", "rename", "unlink", "statfs"};
     std::array<metadata, names.size()> metadata_{};
     using series = std::array<totals, 3>;
     std::mutex mutex_;

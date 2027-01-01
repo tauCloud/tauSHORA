@@ -1,5 +1,5 @@
 // Test transport for shorafs-kernel-cache.py. Only the shorafs_dispatch
-// target substitutes pipes for the mount. libfuse runs its regular loop.
+// target substitutes pipes for the mount. Both loops run the real callbacks.
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include <tau/shora/device/file_device.hpp>
 #include "../../apps/shorafs/logged_mount.hpp"
@@ -18,7 +18,9 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -170,12 +172,15 @@ void trace_transfer(int fd, char op, std::size_t size, off_t offset)
     }
 }
 
+const char* const timeline = std::getenv("SHORAFS_TEST_TIMELINE");
+const char* const timed_leg = std::getenv("SHORAFS_TEST_TIMED_LEG");
 const bool costs = std::getenv("SHORAFS_DISPATCH_COST") != nullptr;
 thread_local unsigned long long packet = 0;
 const auto leg = []() noexcept
 {
     struct stat file{};
-    if (trace_leg && ::stat(trace_leg, &file))
+    const auto* name = trace_leg ? trace_leg : timed_leg;
+    if (name && ::stat(name, &file))
     {
         std::abort();
     }
@@ -195,17 +200,108 @@ long long cpu_ns()
     return time.tv_sec * 1'000'000'000LL + time.tv_nsec;
 }
 
+// Binary per-thread traces for the gap probe. No file writes or shared
+// trace lock in the measured interval. Record scheduler counters so a
+// preemption inside a critical section can be distinguished from CPU.
+thread_local pthread_mutex_t* installer_guard = nullptr;
+
+struct history
+{
+    struct sample
+    {
+        std::uint64_t wall, id, cpu, written_ns, written_bytes;
+        std::uint32_t voluntary, preemptions, event, calls;
+    };
+
+    std::vector<sample> entries;
+
+    history()
+    {
+        entries.reserve(1U << 20);
+    }
+
+    history(const history&) = delete;
+    history& operator=(const history&) = delete;
+    history(history&&) = delete;
+    history& operator=(history&&) = delete;
+
+    ~history()
+    {
+        const auto path = std::string(timeline) + "/" + std::to_string(::gettid());
+        auto* out = std::fopen(path.c_str(), "wb");
+        if (!out || std::fwrite(entries.data(), sizeof(sample), entries.size(), out) != entries.size()
+            || std::fclose(out))
+        {
+            std::abort();
+        }
+    }
+};
+
+struct transfers_taken
+{
+    std::uint64_t ns = 0, bytes = 0;
+    unsigned calls = 0;
+};
+
+thread_local transfers_taken writes;
+
+void mark(unsigned event)
+{
+    static thread_local history log;
+    rusage usage{};
+    ::getrusage(RUSAGE_THREAD, &usage);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    log.entries.push_back(
+        {static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()),
+         packet,
+         static_cast<std::uint64_t>(cpu_ns()),
+         writes.ns,
+         writes.bytes,
+         static_cast<std::uint32_t>(usage.ru_nvcsw),
+         static_cast<std::uint32_t>(usage.ru_nivcsw),
+         event,
+         writes.calls}
+    );
+}
+
 // On a single leg the body flush identifies a commit. Publishing
 // either head (including a floor release) does not count again.
 thread_local bool body = false;
+// Stretch a real guard release while the submission or wait is live.
+thread_local pthread_mutex_t* park_guard = nullptr;
+bool rendezvous();
 } // namespace
 
 // Single-leg packet experiment. The first leg runs on the caller.
 // Zero identifies work outside a callback, including the installer.
 namespace tau::shora::cli
 {
+void park_at_unlock(std::mutex& guard, const char* variable)
+{
+    if (const auto* path = std::getenv(variable); path && !::access(path, F_OK))
+    {
+        park_guard = guard.native_handle();
+    }
+}
+
+void trace_installer(std::mutex& guard)
+{
+    if (timeline)
+    {
+        installer_guard = guard.native_handle();
+    }
+}
+
 void trace_wait(const char* event)
 {
+    if (timeline)
+    {
+        const std::string_view name(event);
+        if (name == "guard" || name == "locked" || name == "turn" || name == "done" || name == "schedule")
+        {
+            mark(static_cast<unsigned>(name.front()));
+        }
+    }
     if (trace_leg)
     {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -215,7 +311,41 @@ void trace_wait(const char* event)
 }
 } // namespace tau::shora::cli
 
+// Observe even the short reentries within a turn. Only the installer
+// thread has a registered request mutex.
+extern "C" int trace_lock(pthread_mutex_t*) asm("__wrap_pthread_mutex_lock");
+extern "C" int trace_unlock(pthread_mutex_t*) asm("__wrap_pthread_mutex_unlock");
+extern "C" int real_lock(pthread_mutex_t*) asm("__real_pthread_mutex_lock");
+extern "C" int real_unlock(pthread_mutex_t*) asm("__real_pthread_mutex_unlock");
+
+int trace_lock(pthread_mutex_t* mutex)
+{
+    const auto result = real_lock(mutex);
+    if (installer_guard == mutex && !result)
+    {
+        mark('L');
+    }
+    return result;
+}
+
+int trace_unlock(pthread_mutex_t* mutex)
+{
+    if (installer_guard == mutex)
+    {
+        mark('U');
+    }
+    const auto result = real_unlock(mutex);
+    if (park_guard == mutex && !result)
+    {
+        park_guard = nullptr;
+        rendezvous();
+    }
+    return result;
+}
+
 // GNU ld's --wrap convention applies only to the linker symbols.
+extern "C" void dispatch_process(fuse_session*, const fuse_buf*) asm("__wrap_fuse_session_process_buf");
+extern "C" void real_process(fuse_session*, const fuse_buf*) asm("__real_fuse_session_process_buf");
 extern "C" int dispatch_mount(fuse_session*, const char*) asm("__wrap_fuse_session_mount");
 extern "C" void dispatch_unmount(fuse_session*) asm("__wrap_fuse_session_unmount");
 
@@ -237,6 +367,29 @@ extern "C" ssize_t real_read(int, void*, size_t, off_t) asm("__real_pread");
 
 namespace
 {
+bool rendezvous()
+{
+    const auto* env = std::getenv("SHORAFS_TEST_SOCKET");
+    if (env)
+    {
+        tau::shora::cli::trace_wait("delay");
+        const std::string_view value(env);
+        int socket = -1;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), socket);
+        if (parsed.ec == std::errc{} && ::write(socket, "B", 1) == 1)
+        {
+            char reply{};
+            if (::read(socket, &reply, 1) != 1)
+            {
+                errno = EIO;
+                return false;
+            }
+            tau::shora::cli::trace_wait("resume");
+        }
+    }
+    return true;
+}
+
 bool wait_for_driver(int fd, const char* variable)
 {
     if (const auto* path = std::getenv(variable))
@@ -246,24 +399,7 @@ bool wait_for_driver(int fd, const char* variable)
         if (!::stat(path, &target) && !::fstat(fd, &file) && target.st_dev == file.st_dev
             && target.st_ino == file.st_ino)
         {
-            const auto* env = std::getenv("SHORAFS_TEST_SOCKET");
-            if (env)
-            {
-                tau::shora::cli::trace_wait("delay");
-                const std::string_view value(env);
-                int socket = -1;
-                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), socket);
-                if (parsed.ec == std::errc{} && ::write(socket, "B", 1) == 1)
-                {
-                    char reply{};
-                    if (::read(socket, &reply, 1) != 1)
-                    {
-                        errno = EIO;
-                        return false;
-                    }
-                    tau::shora::cli::trace_wait("resume");
-                }
-            }
+            return rendezvous();
         }
     }
     return true;
@@ -280,28 +416,62 @@ ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
     }
     // The remap test arms this before mount. Let recovery flush the
     // certificates and stop at the first write to the spare.
-    return !wait_for_driver(fd, "SHORAFS_TEST_WRITE") || fail_member(fd, "write") ? -1
-                                                                                  : real_write(fd, bytes, size, offset);
+    const bool timed = timeline && timed_leg && on_leg(fd);
+    using clock = std::chrono::steady_clock;
+    const auto start = timed ? clock::now() : clock::time_point{};
+    const auto result = !wait_for_driver(fd, "SHORAFS_TEST_WRITE") || fail_member(fd, "write")
+                            ? -1
+                            : real_write(fd, bytes, size, offset);
+    if (timed)
+    {
+        writes.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
+        writes.bytes += size;
+        ++writes.calls;
+    }
+    return result;
 }
 
 // A fenced inline certificate replaces the second flush with FUA.
 ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
 {
     delay_barrier();
-    return !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "fua")
-               ? -1
-               : real_fua(fd, data, count, offset, flags);
+    using tau::shora::cli::trace_wait;
+    if (count == 1)
+    {
+        trace_transfer(fd, 'D', data->iov_len, offset);
+    }
+    const bool log = trace_leg && on_leg(fd);
+    if (log)
+    {
+        constexpr auto first = tau::shora::file_device::data_offset + 2 * tau::shora::write_log::block_bytes;
+        trace_wait(costs && std::cmp_greater_equal(offset, first) ? "commit" : "log");
+    }
+    const auto result = !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "fua")
+                            ? -1
+                            : real_fua(fd, data, count, offset, flags);
+    if (log)
+    {
+        const auto saved = errno;
+        trace_wait("flushed");
+        errno = saved;
+    }
+    return result;
 }
 
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {
     trace_transfer(fd, 'R', size, offset);
+    if (size == 65536 && std::getenv("SHORAFS_TEST_SLOW_READ"))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     if (costs && trace_leg)
     {
         tau::shora::cli::trace_wait(on_leg(fd) ? "log_read" : "drive_read");
     }
     // Arm a data shard or a metadata page independently after mount.
-    if ((size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
+    if (((size == 4608 || size == 8192) && !wait_for_driver(fd, "SHORAFS_TEST_LOG_READ"))
+        || (size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
         || (size == 4096 && !wait_for_driver(fd, "SHORAFS_TEST_METADATA")))
     {
         return -1;
@@ -323,6 +493,30 @@ int dispatch_sync(int fd)
     trace_wait("flushed");
     errno = saved;
     return result;
+}
+
+// The logged loop can receive other packets before processing a sync,
+// and a spare can take the next receive. Attribute CPU and wait events
+// to the actual callback. Stock libfuse loops use the read hook below.
+void dispatch_process(fuse_session* session, const fuse_buf* buf)
+{
+    if ((!trace_leg && !costs && !timeline) || (buf->flags & FUSE_BUF_IS_FD) || buf->size < 16)
+    {
+        real_process(session, buf);
+        return;
+    }
+    std::memcpy(&packet, static_cast<const char*>(buf->mem) + 8, sizeof(packet));
+    if (timeline)
+    {
+        mark('P');
+    }
+    const auto start = costs ? cpu_ns() : 0;
+    real_process(session, buf);
+    if (costs)
+    {
+        std::fprintf(stderr, "cpu %llu %lld\n", packet, cpu_ns() - start);
+    }
+    packet = 0;
 }
 
 int dispatch_mount(fuse_session* session, const char* directory)
@@ -347,15 +541,30 @@ int dispatch_mount(fuse_session* session, const char* directory)
     {
         return real_mount(session, directory);
     }
+    // Keep poll on the request fd in sync with the next packet.
+    std::setvbuf(stdin, nullptr, _IONBF, 0);
     fuse_custom_io io{};
     io.writev = [](int, iovec* data, int count, void*)
     {
         static std::mutex output;
         const std::scoped_lock lock(output);
-        return ::writev(STDOUT_FILENO, data, count);
+        if (timeline)
+        {
+            mark('B');
+        }
+        const auto result = ::writev(STDOUT_FILENO, data, count);
+        if (timeline)
+        {
+            mark('R');
+        }
+        return result;
     };
     io.read = [](int, void* data, std::size_t size, void*) -> ssize_t
     {
+        if (timeline)
+        {
+            mark('F');
+        }
         static thread_local long long start = 0;
         if (costs && packet)
         {
@@ -389,7 +598,7 @@ int dispatch_mount(fuse_session* session, const char* directory)
             return -1;
         }
         std::memcpy(data, &length, sizeof(length));
-        if ((trace_leg || costs) && length >= 16)
+        if ((trace_leg || costs) && length >= 16 && !tau::shora::cli::pass_receiver)
         {
             std::memcpy(&packet, static_cast<char*>(data) + 8, sizeof(packet));
             if (costs)

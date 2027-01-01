@@ -1,0 +1,125 @@
+# Logged FUSE workers
+
+On the supplied Linux 6.18 tmpfs mount, 32 libfuse workers did
+12–15k 4 KiB random writes/s at depth 32 with 64 background requests.
+Two did 34–36k. One did 34–37k at depth 1. A larger queue alone did
+not help. These figures predate the new loop.
+
+## Receive and sync
+
+Writable bound mounts request 64 background operations and congestion
+at 48, leaving room above depth 32. Linux can clamp both
+[INIT values](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/inode.c).
+With multiple workers on the shared FUSE descriptor, one thread receives and
+serves small requests. The others sleep. A cold read, large transfer,
+synchronous write, native sync wait or credit retry passes reception
+to the most recently parked worker. If all are busy the first finisher
+takes over. Buffers stay with their callbacks. There is no spin.
+The guard still covers each edit and log publication. A guard holder
+doing I/O can still stall the queue.
+
+A file FSYNC can look ahead through at most 32 packets including itself.
+Only immediately readable small WRITEs and file FSYNCs join the burst.
+A lone sync goes straight through after a zero-time poll. Each saved sync
+runs the normal callback and liveness check. The first commit covers the
+visible edits and subsequent covered cuts need no media writes. Successful
+sync replies leave the guard first. No worker waits for a batch to fill.
+Each saved packet stays with reception until its own callback starts.
+A terminating READ, LOOKUP, GETATTR or STATFS can go first. A sync on
+another file still covers the visible prefix, including native references.
+
+Admission and session waits pass the receive turn before sleeping.
+During native submission, published names, attributes, space and pinned
+images remain observable. A real atime edit and a mutable read window
+still wait. See the [one-second trace](shorafs-gaps.md) for installer
+handoffs and the cost of committing a full group.
+
+Use `--classic-loop` to compare libfuse's pool with the same INIT settings.
+One worker, read-only mounts, cloned descriptors and requested io_uring
+use libfuse's own loops, including an io_uring fallback.
+
+## Direct opens
+
+For concurrent overwrites within EOF, try `--kernel-cache --parallel-direct-writes`
+with a writable log. O_DIRECT opens return FOPEN_DIRECT_IO and
+FOPEN_PARALLEL_DIRECT_WRITES without KEEP_CACHE. On libfuse before 3.15
+the daemon encodes OPEN directly. CREATE gets direct I/O and needs a
+reopen for the parallel bit. [Linux 6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L1239-L1297)
+still serializes append, growth and cached-mode writes. Avoid overlapping
+ranges if ordering matters. Sync is still explicit.
+
+* `--no-open` cannot return per-handle flags. Dropping it restores OPEN
+  and RELEASE traffic. The default cached mode still supports mixed opens.
+* In parallel mode a conflicting buffered or direct OPEN returns EBUSY
+  until the last opposite handle reaches RELEASE. Close all such handles,
+  unmap, and allow for asynchronous RELEASE. A cached mapping pins its file.
+* Use a buffered open for shared mmap. Direct handles exclude MAP_SHARED.
+  Linux can still allow [MAP_PRIVATE](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L2166-L2193).
+  Do not rely on a private mapping to observe concurrent writes.
+
+## C++ pipe results
+
+Median writes/s, seven alternating runs on a shared host, libfuse 3.14,
+one dense file, tmpfs members and one 512-byte-frame tmpfs log. Each
+run used 8,192 writes or 1,024 write/fdatasync pairs per cell. The
+installer was held after warmup. No pacing or credit retry. The saved
+baseline includes the earlier [foreground changes](shorafs-foreground.md).
+
+| Depth | Senders | After each write | Old 1 worker | Old 2 | Old 32 | New 32 |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | — | 45,196 | 49,586 | 43,039 | 44,756 |
+| 32 | 1 | — | 59,643 | 51,982 | 31,285 | 60,778 |
+| 32 | 4 | — | 70,828 | 46,355 | 19,905 | 57,591 |
+| 1 | 1 | fdatasync | 21,057 | 23,478 | 20,260 | 24,924 |
+| 32 | 1 | fdatasync | 48,559 | 49,934 | 33,075 | 47,095 |
+| 32 | 4 | fdatasync | 38,505 | 33,647 | 14,288 | 39,443 |
+
+New 32-worker depth-32 writes ranged from 39,948 to 67,355/s with one
+sender. An earlier five-run series gave 58,576/s with one and 68,214/s
+with four. A sustained 60k is unproven. Pipe framing serializes senders
+and bypasses VFS locks, device polling, OPEN and kernel scheduling.
+On a subsequent shared tmpfs mount the owner measured 34–39k writes/s
+at depth 1 and 14–27k at depth 32 with the new loop and 32 workers.
+These figures precede the wait and installer changes. Reopen cost is unknown.
+
+Five more alternating pairs used the same binary and input buffering.
+At 32 workers, switching from `--classic-loop` to the new loop took
+depth-32 writes from 36,132 to 55,856/s with one sender and 40,902 to
+60,346/s with four. One-sender sync pairs rose from 25,862 to 46,276/s
+at depth 32 and fell from 24,136 to 23,196/s at depth 1.
+
+The cut test holds a log commit, queues 16 interleaved writes and syncs,
+checks one further body and both heads, then kills and reopens. Mixed
+runs hold a separate log read and delay native shard reads by 1 ms,
+one 4 KiB read per 128 writes. The client checks replies and restart data.
+
+## Run
+
+Set `TMPDIR` to a scratch tmpfs with room for file members and a 2 GiB
+log. Build `shora`, `shorafs`, `shorafs_dispatch` and `shorafs_stress`
+with tests and shoraFS enabled. The 3.18 pipe fixture needs libfuse
+built with `-Denable-custom-io=true`.
+
+```sh
+bin=bld/linux/x86_64/release
+testdir=tests/integration
+python3 -B "$testdir/shorafs-workers.py" "$bin" --check
+python3 -B "$testdir/shorafs-waits.py" "$bin"
+python3 -B "$testdir/shorafs-workers.py" "$bin" --before "$old_bin" --runs 7 --sync 1024
+python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --classic --sync 1024
+python3 -B "$testdir/shorafs-workers.py" "$bin" --mixed --workers 2,32 --senders 1,4,32 --sync 512
+```
+
+For a real mount with fio, run the worker sweep then compare no-open,
+ordinary OPEN and parallel OPEN. The last two commands include 32 psync
+jobs on the same file, a warm open/close loop and mapped-page checks.
+Each cell starts after a drain. Exclude cells with pacing or retries.
+Check the reported sync samples per write and actual io_uring use.
+
+```sh
+probe=tests/integration/shorafs-worker-mount.py
+python3 -B "$probe" "$bin" --classic --workers 1,2,32 --modes no-open --cases w1,w32
+python3 -B "$probe" "$bin" --workers 1,2,32 --modes no-open --cases w1,w32
+python3 -B "$probe" "$bin" --workers 32 --runs 3
+python3 -B "$probe" "$ring_bin" --workers 32 --uring 4
+```
