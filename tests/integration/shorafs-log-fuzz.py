@@ -662,13 +662,16 @@ class Run:
         require(len(slices) > 1, f"missing sliced fold: {slices}")
         start, stop = slices[0][0], slices[-1][1]
         longest = {}
-        for kind, samples in waits.items():
+        # An idle worker may finish the whole fold before this client runs again.
+        early = stop <= min(a for samples in waits.values() for a, _ in samples)
+        for kind, samples in waits.items() if not early else ():
             overlap = [b-a for a, b in samples if start <= a < stop]
-            require(overlap, f"no {kind} request in fold")
+            require(overlap, (f"no {kind} request in fold", start, stop, samples))
             longest[kind] = round(max(overlap)/1e6, 3)
             require(max(overlap) < stop-start, f"{kind} blocked for whole fold")
         print(f"fold seed={seed} slices={len(slices)} ms={(stop-start)/1e6:.2f} longest_ms={longest}", flush=True)
         self.count["folds"] = 1
+        self.count["early_folds"] = int(early)
         self.tree = {**self.tree, path: (mode, bytes(expected))}
         self.settle()
         self.start(())

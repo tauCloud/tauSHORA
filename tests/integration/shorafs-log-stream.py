@@ -191,10 +191,11 @@ def backlog(bindir, root, size, requests, fragmented, group_stop=False):
             if fragmented:
                 print(f"O_DSYNC n={len(waits)} p50/p99/max ms {percentiles(waits)}", flush=True)
                 if group_stop:
-                    require(dirty > 16*MIB, "no large group left at shutdown")
+                    # An idle drive takes smaller groups while the log is nearly empty.
+                    require(dirty > 16*MIB and pages > 512*batches, "no large group left at shutdown")
                 else:
                     require(after["log_pages"] >= 1200000, "short fragmented run")
-                require(batches and pages > 4096*batches, "no sustained grouping of 16 MiB packs")
+                    require(batches and pages > 4096*batches, "no sustained grouping of 16 MiB packs")
         if not group_stop:
             longest = stream(point, path.name, size, rewrite=True)
         stop = monotonic_ns()

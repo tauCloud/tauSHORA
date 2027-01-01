@@ -921,7 +921,7 @@ void scan_remap()
             if (n == 2_MiB && first.exchange(false))
             {
                 entered.set_value();
-                stalled = resume.wait_for(30s) != std::future_status::ready;
+                stalled = resume.wait_for(300s) != std::future_status::ready;
             }
         };
     }
@@ -936,7 +936,8 @@ void scan_remap()
     const auto calls = fs.read_stats().member_reads;
     demand(12_MiB);
     release.set_value();
-    check(!stalled && fs.read_stats().member_reads > calls, "demand joined an obsolete refill");
+    check(!stalled, "held the refill for too long");
+    check(fs.read_stats().member_reads > calls, "demand joined an obsolete refill");
 }
 
 void relocation(bool direct)

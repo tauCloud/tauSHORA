@@ -31,7 +31,7 @@ bool paged_index::replace_dense(
         "index fold needs a clean dense tree"
     );
     const auto entries = pairs * 2;
-    if (!job || job->source != root_)
+    if (!job)
     {
         job = std::make_shared<dense_fold>();
         job->source = root_;
@@ -50,7 +50,8 @@ bool paged_index::replace_dense(
         cache_index_.clear();
     }
     auto& state = *job;
-    require(state.entries == entries, errc::corrupt, "file changed during fold");
+    // No edit, repair or other publication can move this root between slices.
+    require(state.source == root_ && state.entries == entries, errc::corrupt, "file changed during fold");
     constexpr auto pages_per_run = 16_MiB / page_size;
     const auto quantum = sliced ? std::min<std::size_t>(cache_limit_, pages_per_run) : pages_per_run;
     do

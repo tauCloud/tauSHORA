@@ -192,6 +192,9 @@ def run(directory, layout, version, logged):
             require(stats["log_capacity_bytes"] >= stats["log_occupied_bytes"] > 0 and
                     stats["log_dirty_bytes"] >= stats["log_retained_bytes"] >= 0 and
                     stats["log_pinned_bytes"] == 0 and stats["log_batches"] >= 0, stats)
+        if logs:  # Pages still in the log bypass the file cache.
+            subprocess.run([fs, "gc", dest], check=True, capture_output=True)
+            require(not cache("stats")["log_dirty_bytes"], "collection left dirty pages")
         cache("drop")
         for _ in range(3):
             with dest.open("rb", buffering=0) as f:

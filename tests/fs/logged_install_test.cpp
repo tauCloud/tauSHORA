@@ -1287,6 +1287,49 @@ void logged_delta_tests()
         check(slices > 1, "missed later fold slices");
         check(fs.read(2, 127 * page, page) == byte_buffer(page, 91), "lost a write between slices");
     }
+    // A reader on the old view sees none of the slots that the new
+    // table replaces. Read unchanged neighbors of every changed page.
+    {
+        const installation shared(disk, policy::drop_all);
+        std::mutex mutex;
+        logged_session fs(shared.members(), "vol", shared.logs(), mode::writable);
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        constexpr unsigned count = 64;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.write(2, i * 64ULL * page, byte_buffer(page, 99));
+        }
+        fs.sync();
+        unsigned checked = 0;
+        bool reading = false;
+        for (const auto& member : shared.rig.simulated)
+        {
+            member->data.before_read = [&](auto, auto)
+            {
+                if (reading || guard.owns_lock())
+                {
+                    return;
+                }
+                const std::scoped_lock lock(mutex);
+                reading = true;
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    const auto pos = i * 32 + 3;
+                    const auto want = byte_buffer(page, static_cast<std::uint8_t>(1 + pos % 251));
+                    check(fs.read(2, pos * 2ULL * page, page) == want, "the old view saw a new slot");
+                }
+                reading = false;
+                ++checked;
+            };
+        }
+        check(fs.background_step(guard, count, true).deltas && checked, "no read during a delta turn");
+        for (const auto& member : shared.rig.simulated)
+        {
+            member->data.before_read = {};
+        }
+        fs.audit();
+    }
     // The borrowed view must stay valid while a namespace or data edit
     // replaces chunks. Return the highest slots, then grow through them.
     {
