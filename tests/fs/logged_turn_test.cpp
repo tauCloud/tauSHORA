@@ -124,6 +124,15 @@ void scheduling()
         }
     }
 
+    cli::drive_load startup;
+    startup.sample(1000, 0, 0, 0, 1_MiB);
+    check(startup.defer(1000, 20000, 20000, 900000, 0), "missed initial direct sample");
+    check(!startup.defer(1040, 20000, 20000, 900000, 0), "idle direct sample blocked placement");
+
+    startup.sample(1200, 0, 0, 0, 2_MiB);
+    check(startup.defer(1200, 21000, 20000, 900000, 0), "stacked placement behind a barrier");
+    check(!startup.defer(1201, 21000, 20000, 500, 0), "resumed stream ignored pressure");
+
     cli::drive_load parallel;
     for (std::uint64_t t = 1; t < 100; ++t)
     {
@@ -176,6 +185,101 @@ void start(logged_session& fs, std::mutex& mutex)
     {
         fs.background_step(guard, fs.background_budget(), true);
     }
+}
+
+// Losing the last inline image must not turn a long namespace prefix
+// into an empty grouped trial. Keep the stream's idle deadline until
+// pressure, then make progress even when the first edit is a deletion.
+void namespace_stream()
+{
+    const volume disk(4_GiB);
+    auto now = shora_fs::unix_ns();
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, [&] { return now; });
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    fs.create("old-name");
+    fs.drain();
+    fs.unlink("old-name");
+    for (unsigned i = 0; i < 2050; ++i)
+    {
+        const auto name = std::to_string(i);
+        fs.create(name);
+        fs.unlink(name);
+    }
+    check(fs.needs_service(), "idle names did not wake installer");
+    fs.append(stream, byte_buffer(1_MiB, 17));
+    check(fs.service_delay_ms() == 200, "namespace forced a barrier at stream start");
+    now += 200000000;
+    check(fs.needs_service() && fs.background_budget() > 4096, "missed namespace deadline");
+    const auto before = fs.stats();
+    const auto step = fs.background_step(guard, fs.background_budget());
+    check(step.edits && fs.stats().applied > before.applied, "empty namespace turn");
+    fs.drain();
+    check(!fs.lookup("old-name") && fs.read(stream, 0, 1_MiB) == byte_buffer(1_MiB, 17), "wrong installed suffix");
+}
+
+// A group commit between two appends must not turn the second
+// request into sixteen inline frames just because cold pages remain.
+void mixed_stream()
+{
+    const volume disk(4_GiB);
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    start(fs, mutex);
+    const std::unique_lock guard(mutex);
+    const byte_buffer chunk(1_MiB, 41);
+    fs.append(stream, chunk);
+    for (unsigned i = 0; i < logged_session::batch_pages; ++i)
+    {
+        fs.write(other, i * page, byte_buffer(page, 17));
+    }
+    fs.sync();
+    const auto before = fs.stats();
+    fs.append(stream, chunk);
+    const auto after = fs.stats();
+    check(after.referenced_pages == 512 && before.dirty_bytes == after.dirty_bytes, "stream switched to inline");
+    fs.drain();
+    check(fs.read(stream, 1_MiB - page, 2 * page) == byte_buffer(2 * page, 41), "wrong stream boundary");
+}
+
+// Clipping the middle of a reference must retain both sides, including
+// the original page CRC states. Exercise the FUSE prepared-page path.
+void split_stream()
+{
+    const volume disk(4_GiB);
+    byte_buffer expected(1_MiB, 29);
+    const auto verify = [&](const logged_session& fs)
+    {
+        check(fs.read(stream, 0, 1_MiB) == expected, "lost reference fragment");
+        check(fs.stat(stream)->allocated == 1_MiB - 2 * page, "wrong split allocation");
+        using kind = shora_fs::seek_target;
+        check(fs.seek(stream, page + 13, kind::hole) == 35 * page, "early hole inside reference");
+        check(fs.seek(stream, 35 * page, kind::data) == 37 * page, "missing right fragment");
+    };
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        fs.append(stream, expected);
+        const write_log::prepared_page image(byte_buffer(page, 53), stream, 9 * page);
+        fs.write(stream, image.offset, *image.bytes, false, &image);
+        std::ranges::copy(*image.bytes, expected.begin() + 9 * page);
+        fs.punch_hole(stream, 35 * page, 2 * page);
+        std::fill_n(expected.begin() + 35 * page, 2 * page, 0);
+        fs.truncate(stream, 1_MiB - 123);
+        expected.resize(1_MiB - 123);
+        fs.sync();
+        verify(fs);
+        fs.write(stream, 0, byte_buffer(1_MiB, 97));
+    }
+    const volume cut(disk, policy::drop_all);
+    logged_session replay(cut.members(), "vol", cut.logs(), mode::writable);
+    verify(replay);
+    replay.drain();
+    verify(replay);
+    replay.audit();
 }
 
 std::uint64_t place(std::size_t i)
@@ -671,6 +775,9 @@ void logged_turn_tests()
         return;
     }
     scheduling();
+    namespace_stream();
+    mixed_stream();
+    split_stream();
     mixed_turn();
     hot_backlog();
     hot_expiry();

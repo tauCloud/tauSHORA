@@ -84,6 +84,13 @@ public:
         {
             seeks_until_ = now + (now < seeks_until_ ? 160 : 64);
         }
+        // A native barrier can take longer than the sample window.
+        // Give resumed appends a fresh sample before starting another
+        // checkpoint. Pressure and page deadlines still take precedence.
+        if (output && now >= stream_until_)
+        {
+            first_ = 0;
+        }
         if (input || output)
         {
             traffic_ += input + output;
@@ -141,7 +148,10 @@ public:
             // that gap in proportion to the remaining credits.
             return !draining_ || now - first_ < previous_ms * 2 * room / peak_room_;
         }
-        if (now < busy_until_ || (now < stream_until_ && now - first_ < previous_ms))
+        // At startup there is no measured turn to cover the first
+        // bandwidth sample. Give direct traffic one sampling interval.
+        const auto grace = direct_ ? std::max<std::uint64_t>(40, previous_ms) : previous_ms;
+        if (now < busy_until_ || (now < stream_until_ && now - first_ < grace))
         {
             return true;
         }

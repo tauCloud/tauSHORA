@@ -31,6 +31,9 @@ def pattern(index, width):
 
 def stream(point, name, size, rewrite=False):
     mixed = name == "mixed"
+    sequence = name in ("clean", "churn", "random")
+    finished = count(1)
+    first = []
     flags = os.O_WRONLY if rewrite else os.O_WRONLY | os.O_CREAT | os.O_EXCL
     start = Barrier(DEPTH + 1)
     stop = Event()
@@ -42,6 +45,10 @@ def stream(point, name, size, rewrite=False):
             side = os.open(point / "sync", flags | os.O_DSYNC, 0o600)
             stack.callback(os.close, side)
 
+        if name == "random":
+            side = os.open(point / "side", flags | os.O_DIRECT, 0o600)
+            stack.callback(os.close, side)
+
         def writer():
             samples = []
             with mmap.mmap(-1, MIB) as data:
@@ -51,6 +58,12 @@ def stream(point, name, size, rewrite=False):
                     begin = monotonic_ns()
                     require(os.pwrite(fd, data, i*MIB) == MIB, "short stream write")
                     samples.append(monotonic_ns() - begin)
+                    if next(finished) == min(size, 1024):
+                        first.append(monotonic_ns())
+                    if name == "random":
+                        data[:4096] = pattern(i, 4096)
+                        at = (i * 7919 % (1 << 18)) * 4096
+                        require(os.pwrite(side, memoryview(data)[:4096], at) == 4096, "short side write")
             return samples
 
         def synchronous():
@@ -72,11 +85,19 @@ def stream(point, name, size, rewrite=False):
                 writes = [latency for job in jobs for latency in job.result()]
             finally:
                 stop.set()
-            os.fdatasync(fd)
-            seconds = (monotonic_ns() - begin) / 1e9
+            sync_start = monotonic_ns()
+            if sequence or rewrite:
+                os.fsync(fd)
+            else:
+                os.fdatasync(fd)
+            end = monotonic_ns()
+            seconds = (end - begin) / 1e9
             require(len(writes) == size, "missing stream writes")
             print(f"{name} {size/seconds:.2f} MiB/s through sync, write p50/p99/max ms {percentiles(writes)}")
-            if rewrite:
+            if sequence or rewrite:
+                print(f"first {min(size, 1024)} MiB {(first[0]-begin)/1e6:.1f} ms,"
+                      f" fsync {(end-sync_start)/1e6:.1f} ms,"
+                      f" over 200 ms {sum(t > 200_000_000 for t in writes)}", flush=True)
                 return max(writes)
             if mixed:
                 waits = sync.result()
@@ -101,7 +122,7 @@ def verify(point, name, size, rewrite=False, owners=None, patched=False):
         require(not src.read(1), "long stream")
 
 
-def prepare(bindir, root, size, logged, rewrite=False, fragmented=False):
+def prepare(bindir, root, size, logged, rewrite=False, fragmented=False, sequence=False):
     cli, fs = bindir / "shora", bindir / "shorafs"
     members = [root / name for name in "abcd"]
     zones = max(8, (3*size + 511)//512 + 4)
@@ -110,12 +131,54 @@ def prepare(bindir, root, size, logged, rewrite=False, fragmented=False):
         subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=180)
 
     for disk in members:
-        run(cli, "native-member-create", disk, 256, zones + 4, 4096 if rewrite else 512, 4096)
+        run(cli, "native-member-create", disk, 256, zones + 4, 4096 if rewrite or sequence else 512, 4096)
     run(cli, "native-array-create", "raid10", "test", zones, "--format", 9, "--stripe-unit-kib", 64, *members)
     run(cli, "native-volume-create", "files", zones, *members)
-    arena = 393216 if fragmented else 655360 if rewrite else 8192
+    arena = 393216 if fragmented else 655360 if rewrite else 65536 if sequence else 8192
     run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", arena, *members)
     return members, bind_log(cli, members, 3, logged, size=4 << 30, legs=1)
+
+
+def sequence(bindir, root, size, name):
+    fs = bindir / "shorafs"
+    point = root / "mnt"
+    point.mkdir()
+    members, logs = prepare(bindir, root, size, True, sequence=True)
+    report = root / "stats"
+    with (report.open("wb") as output,
+          mounted(fs, members, point, *logs, "--workers", "16", "--path-stats",
+                  "--kernel-cache", "--parallel-direct-writes", stats=output, shutdown_timeout=300)):
+        if name == "churn":
+            for i in range(5000):
+                path = point / str(i)
+                with path.open("xb", buffering=0) as dst:
+                    require(dst.write(pattern(i, 4096)) == 4096, "short create")
+                    require(os.pwrite(dst.fileno(), pattern(i+1, 4096), 0) == 4096, "short rewrite")
+                path.rename(point / f"new{i}")
+            for i in range(5000):
+                (point / f"new{i}").unlink()
+        stream(point, name, size)
+        fd = os.open(point / name, os.O_RDONLY | os.O_DIRECT)
+        try:
+            with mmap.mmap(-1, MIB) as data:
+                begin = monotonic_ns()
+                for i in range(size):
+                    require(os.preadv(fd, [data], i*MIB) == MIB, "short direct read")
+                print(f"scan {size*1e9/(monotonic_ns()-begin):.2f} MiB/s", flush=True)
+        finally:
+            os.close(fd)
+    stats, = [json.loads(line) for line in report.read_bytes().splitlines() if line.startswith(b"{")]
+    print({k: v for k, v in stats.items() if k.startswith(("request_write", "log_", "path_write"))})
+    require(not stats["request_write_errors"] and stats["request_write_count"] >= size, "missing writes")
+    with mounted(fs, members, point, *logs, "--read-only", startup_timeout=300, shutdown_timeout=300):
+        verify(point, name, size)
+        if name == "churn":
+            require(not any(point.glob("new*")), "deleted file returned")
+        if name == "random":
+            with (point / "side").open("rb", buffering=0) as src:
+                for i in range(size):
+                    at = (i * 7919 % (1 << 18)) * 4096
+                    require(os.pread(src.fileno(), 4096, at) == pattern(i, 4096), "lost side write")
 
 
 def backlog(bindir, root, size, requests, fragmented, group_stop=False):
@@ -264,6 +327,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--mib", type=int, default=512)
+    parser.add_argument("--sequence", choices=("clean", "churn", "random"),
+                        help="one direct stream, final fsync, direct scan and remount on a single log")
     parser.add_argument("--rewrite", type=int, metavar="WRITES_PER_WORKER",
                         help="two rounds of 32 random writers, then overwrite the same file at QD16")
     parser.add_argument("--fragmented", action="store_true",
@@ -276,7 +341,11 @@ if __name__ == "__main__":
             "--fragmented needs --mib 32768 --rewrite 32768")
     require(not args.group_stop or (args.rewrite and not args.fragmented and args.rewrite <= 4*args.mib),
             "--group-stop needs --rewrite with disjoint samples and excludes --fragmented")
-    if args.rewrite is not None:
+    if args.sequence:
+        require(args.rewrite is None, "--sequence excludes --rewrite")
+        with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
+            sequence(args.bindir.resolve(), Path(tmp), args.mib, args.sequence)
+    elif args.rewrite is not None:
         require(args.rewrite > 0 and args.mib >= 4096, "expected a positive count and at least 4096 MiB")
         with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
             backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite,

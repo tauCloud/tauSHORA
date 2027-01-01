@@ -30,7 +30,7 @@ void logged_session::enable_pipeline(std::mutex& guard, io::backend backend, voi
 {
     auto& s = *state_;
     s.writable();
-    require(!s.request_mutex && !s.pending_data, errc::invalid, "active log pipeline");
+    require(!s.request_mutex && !s.pending_pages, errc::invalid, "active log pipeline");
     s.array->store_.set_io(std::make_shared<io::engine>(backend));
     s.request_mutex = &guard;
     s.handoff = handoff;
@@ -72,7 +72,7 @@ bool logged_session::state::inline_append(std::size_t bytes) const
     // writes. At the hard window use any fully funded inline space
     // instead of waiting for that particular record to retire.
     const bool backlog = heat->size() >= batch_pages;
-    const bool window = backlog && referenced + pages > reference_limit();
+    const bool window = backlog && reference_units + reference_cost(pages, 1) > reference_limit();
     if (!window)
     {
         // A sync behind a queued reference has to wait for both
@@ -85,7 +85,9 @@ bool logged_session::state::inline_append(std::size_t bytes) const
         const auto limit = std::min<std::size_t>(share, blocked || deep ? 16_MiB : 8_MiB);
         // A clean fold has no old data to move. Wait for that single
         // checkpoint instead of turning a new stream into inline packs.
-        if ((!blocked && (pending_data || !queued.requests.empty())) || (bypass_pages + pages) * page > limit
+        // Filling a log group can clear pending_pages in the middle
+        // of a stream. Keep the next append on the same native path.
+        if ((!blocked && (referenced || !queued.requests.empty())) || (bypass_pages + pages) * page > limit
             || (!backlog && !array->pending_remaps()))
         {
             return false;
@@ -136,20 +138,22 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
     }
     auto at = aligned(tx.offset + page - 1);
     const auto end = aligned(tx.offset + tx.length);
+    const auto pages = (end - at) / page;
     // H may be many turns short of the oldest reference. Spread the
     // window over the peak depth of this stream, leaving initial room
-    // and releasing at most two pages per retired frame. Count up to
+    // and releasing at most two units per retired frame. Count up to
     // the last reference so later inline writes cannot delay a waiter.
-    if (request_mutex)
+    const auto check_window = [&](std::size_t spans)
     {
         const auto limit = reference_limit();
         const auto frames = referenced && heat->size() ? reference_tail - space.applied : 0;
         const auto held = frames * limit / std::max(limit / 2, reference_depth + reference_headroom);
-        if (referenced + (end - at) / page + held > limit)
+        if (request_mutex && reference_units + reference_cost(pages, spans) + held > limit)
         {
             throw append_retry("waiting for direct reference credits");
         }
-    }
+    };
+    check_window(1);
     if (space.free_pages < (end - at) / page + soft_reserve || !span_pages)
     {
         throw append_retry("no space for direct append");
@@ -182,6 +186,10 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
             if (tx.direct.size() == direct_spans)
             {
                 throw append_retry("too many direct spans");
+            }
+            if (!tx.direct.empty())
+            {
+                check_window(tx.direct.size() + 1);
             }
             auto& run = tx.direct.emplace_back(shora_fs::extent{at, length, zone.wp, zone.generation});
             run.extend(bytes.subspan(at - tx.offset, length));
@@ -243,10 +251,16 @@ void logged_session::state::append_direct(const transaction& tx, std::span<const
     submitting = request_mutex != nullptr;
     try
     {
+        // Each callback with a ticket owns a whole native batch. Keep
+        // one successor in flight. Sixteen 1 MiB requests should
+        // not accumulate sixteen 8 MiB batches. No new edit
+        // can pass this provisional frame while its owner sleeps.
+        await_submission([&] { return failed || landing < 2; });
+        check_health();
         outside(
             [&]
             {
-                if (!request_mutex && !pending_data && array->journal_layout().epoch != array->store_.sequence())
+                if (!request_mutex && !pending_pages && array->journal_layout().epoch != array->store_.sequence())
                 {
                     array->recovery_checkpoint();
                 }
@@ -284,7 +298,7 @@ void logged_session::state::append_direct(const transaction& tx, std::span<const
         submitting = false;
         submitted.notify_all();
         pin_direct(records.back(), tx);
-        pending_data = true;
+        pending_pages += pages;
         disk_usage.written += pages * page;
         capacity_pages -= pages;
         space.free_pages -= pages;
@@ -343,8 +357,8 @@ void logged_session::state::submit_queued(std::unique_lock<std::mutex>& guard)
     reserve_data();
     valid(space.free_pages == capacity_pages && space.free_pages >= held);
     space.free_pages -= held;
+    pending_pages += queued.pages;
     queued = {};
-    pending_data = true;
     submitted.notify_all();
 }
 

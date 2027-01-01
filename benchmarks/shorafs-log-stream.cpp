@@ -1,6 +1,7 @@
 // Model a full FIFO at the filesystem sequencer. Refill each of the 16
 // client slots at completion. Charge worker turns to the same disks.
 #include <tau/shora/fs/logged_session.hpp>
+#include <tau/shora/io/path_timing.hpp>
 #include "../apps/shorafs/logged_mount.hpp"
 #include "../apps/shorafs/request_stats.hpp"
 #include "log-timing.hpp"
@@ -38,6 +39,42 @@ struct result
     member_io_counters io;
     std::uint64_t ns = 0;
 };
+
+// Install the small files in batches. Leave the last 2,500 unlinks
+// committed in the log when the stream starts.
+void churn(logged_session& fs)
+{
+    const byte_buffer initial(4_KiB, 17);
+    const byte_buffer changed(4_KiB, 23);
+    for (unsigned i = 0; i < 5000; ++i)
+    {
+        const auto name = std::to_string(i);
+        const auto ino = fs.create(name).ino;
+        fs.write(ino, 0, initial);
+        fs.write(ino, 0, changed);
+        fs.rename(name, "new" + name);
+        if ((i + 1) % 500 == 0)
+        {
+            fs.drain();
+        }
+    }
+    for (unsigned i = 0; i < 5000; ++i)
+    {
+        fs.unlink("new" + std::to_string(i));
+        if (i == 2499)
+        {
+            fs.drain();
+        }
+    }
+    fs.sync();
+}
+
+void breakdown(const member_io_counters& io)
+{
+    std::cout << " drive_ms " << io.busy_ns / 4000000 << " seeks_total " << io.other_seeks + io.readback_seeks
+              << " aux_write_KiB " << io.metadata_write_bytes / 1_KiB << " read_KiB " << io.read_bytes / 1_KiB
+              << " data_KiB " << io.data_write_bytes / 1_KiB;
+}
 
 // Assign offsets before admission, just like independent pwrite callers.
 // Keep all worker turns and the final sync in the wall clock interval.
@@ -102,6 +139,7 @@ result threaded(
     cli::fair_requests gate;
     std::latch ready(depth + 1);
     std::atomic<unsigned> next = 0;
+    std::array<io::path_timing, depth> paths{};
     std::vector<std::future<void>> clients;
     clients.reserve(depth);
     for (unsigned i = 0; i < depth; ++i)
@@ -109,8 +147,9 @@ result threaded(
         clients.push_back(
             std::async(
                 std::launch::async,
-                [&]
+                [&, i]
                 {
+                    const io::path_timing::capture capture(paths[i]);
                     ready.arrive_and_wait();
                     for (auto index = next++; index < count; index = next++)
                     {
@@ -158,6 +197,7 @@ result threaded(
     {
         client.get();
     }
+    const auto end = cli::monotonic_ns();
     if (stage)
     {
         stage->sync();
@@ -184,6 +224,22 @@ result threaded(
     {
         std::cout << " last_refusal \"" << refusal[worst] << '"';
     }
+    breakdown(io);
+    io::path_timing totals;
+    for (const auto& path : paths)
+    {
+        totals.add(path);
+    }
+    for (unsigned i = 0; i < totals.ns.size(); ++i)
+    {
+        std::cout << ' ' << io::path_timing::names[i] << "_ms " << totals.ns[i] / 1000000;
+    }
+    const auto& profile = stats.profile;
+    std::cout << " sync_ms " << (ns - (end - start)) / 1000000 << " pace_ms " << profile.pacing.ns / 1000000
+              << " refused_ms " << profile.refused.ns / 1000000 << " worker_ms " << profile.turns.ns / 1000000
+              << " cpu_ms " << profile.cpu_ns / 1000000 << " replay_ms "
+              << profile.stages[static_cast<unsigned>(log_stage::replay)].ns / 1000000 << " retire_ms "
+              << profile.stages[static_cast<unsigned>(log_stage::retire)].ns / 1000000;
     report("write", writes);
     report("acquire", waits);
     std::cout << " passed_max " << std::ranges::max(overtakes) << '\n' << std::flush;
@@ -324,9 +380,24 @@ void scan(logged_session& log, timing_model& model, v9_rig& rig, unsigned count,
     std::cout << '\n' << std::flush;
 }
 
+// Account separately for work moved past sync and scan.
+void drain(logged_session& log, std::unique_lock<std::mutex>& guard, timing_model& model)
+{
+    const auto begin = model.sync();
+    std::uint64_t turns = 0;
+    while (log.stats().applied != log.stats().visible)
+    {
+        const auto step = log.background_step(guard, log.background_budget(), true);
+        check(step.edits || step.fold, "stalled after stream");
+        ++turns;
+    }
+    std::cout << "drain_ms " << (model.sync() - begin) / 1000000 << " turns " << turns << '\n' << std::flush;
+}
+
 result measure(unsigned count, std::string_view mode, bool realtime, unsigned backlog = 0, unsigned prefix = 0)
 {
-    const bool probe = mode == "offset" || mode == "prelude" || mode == "pending";
+    const bool workload = mode == "clean" || mode == "churn" || mode == "random";
+    const bool probe = workload || mode == "offset" || mode == "prelude" || mode == "pending";
     v9_rig rig({raid_layout::raid10, 4}, zones + 4);
     {
         auto array = rig.create(zones);
@@ -356,9 +427,18 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         const zoned_file_set members{rig.metadata.devices, rig.devices};
         const write_log::devices logs{leg};
         write_log_fence::bind(members, "vol", logs, write_log_fence::mode::single);
-        if (mode == "rewrite")
+        if (realtime && mode == "churn")
         {
             logged_session seed(members, "vol", logs, logged_session::mode::writable);
+            churn(seed);
+            seed.close();
+        }
+        if (mode == "rewrite")
+        {
+            // Seed and replay on the same clock. A real timestamp in
+            // virtual time forces every turn through clock rollback.
+            const auto now = [realtime] { return realtime ? shora_fs::unix_ns() : 0; };
+            logged_session seed(members, "vol", logs, logged_session::mode::writable, {}, now);
             const byte_buffer page(4_KiB, 42);
             std::mt19937_64 random(47011); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
             for (unsigned i = 0; i < backlog; ++i)
@@ -426,6 +506,10 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         {
             log->background_step(guard, log->background_budget(), true);
         }
+        if (mode == "churn")
+        {
+            churn(*log);
+        }
         if (mode == "prelude")
         {
             small_files(*log, prefix);
@@ -442,10 +526,30 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
             log->write(3, 0, page);
             log->sync();
         }
-        ino = log->create("new").ino;
+        if (!workload)
+        {
+            ino = log->create("new").ino;
+        }
         std::cout << "written_KiB " << log->usage().written / 1_KiB << " dirty " << log->stats().dirty_bytes << '\n'
                   << std::flush;
     }
+    // Count actual changes of view on one spindle, separately from
+    // discontinuities inside the conventional area. Exclude the first
+    // access, whose predecessor was outside the measured interval.
+    std::optional<bool> data;
+    std::uint64_t switches = 0;
+    const auto track = [&](v9_device& disk, bool zoned)
+    {
+        const auto issue = [&, zoned](auto, auto)
+        {
+            switches += data && *data != zoned;
+            data = zoned;
+        };
+        disk.before_read = issue;
+        disk.observe_write = issue;
+    };
+    track(*rig.metadata.simulated.front(), false);
+    track(rig.simulated.front()->data, true);
     const auto baseline = model->counters();
     std::uint64_t installs = 0;
     std::uint64_t install_ns = 0;
@@ -472,6 +576,8 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
     unsigned index = 0;
     unsigned completed = 0;
     unsigned queued = 0;
+    std::mt19937_64 random(47011); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+    std::uint64_t first_ns = 0;
     auto write = [&]
     {
         if (log)
@@ -482,7 +588,15 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         {
             stage->write(2, completed * 1_MiB, chunk);
         }
+        if (mode == "random")
+        {
+            log->write(3, random() % (backlog_bytes / 4_KiB) * 4_KiB, page);
+        }
         const auto done = model->sync();
+        if (completed + 1 == std::min(1024U, count))
+        {
+            first_ns = done - start;
+        }
         writes.push_back(done - std::exchange(submitted[completed % depth], done));
         if (probe)
         {
@@ -500,6 +614,8 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
     unsigned refusals = 0;
     unsigned blocked = 0;
     unsigned longest = 0;
+    cli::drive_load load;
+    std::uint64_t previous_ms = 0;
     while (completed < count)
     {
         bool refused = false;
@@ -526,6 +642,24 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         }
         if (log && (refused || log->needs_service()))
         {
+            if ((workload || mode == "rewrite") && !refused)
+            {
+                const auto space = log->stats();
+                const auto now = model->sync() / 1000000;
+                load.sample(now, 0, 0, 0, space.referenced_pages * 4_KiB);
+                if (log->can_defer()
+                    && load.defer(
+                        now,
+                        space.visible,
+                        (space.dirty_bytes - space.retained_bytes) / 4_KiB,
+                        log->write_room(),
+                        previous_ms
+                    ))
+                {
+                    continue;
+                }
+            }
+            load.started();
             // Isolate the initial sync of background_step from installation.
             const auto begin = model->sync();
             log->sync();
@@ -564,10 +698,12 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
             };
             const auto step = log->background_step(guard, log->background_budget(), refused, overlap);
             check(!refused || step.edits, "no progress on retry");
+            previous_ms = (model->sync() - begin) / 1000000;
             installs += step.edits;
             install_ns += model->sync() - committed;
         }
     }
+    const auto before_sync = model->sync();
     if (log)
     {
         log->sync();
@@ -577,9 +713,17 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         stage->sync();
     }
     result out{model->totals() - before, model->sync() - start};
+    for (auto* disk : {rig.metadata.simulated.front().get(), &rig.simulated.front()->data})
+    {
+        disk->before_read = {};
+        disk->observe_write = {};
+    }
     const auto& io = out.io;
     check(io.data_write_bytes >= count * 2_MiB && io.data_writes, "missing mirrored data");
-    check(probe || !log || mode == "mixed" || (installs && queued), "no overlap with installer");
+    if (log && (mode == "direct" || mode == "buffered"))
+    {
+        check(!installs && log->stats().referenced_pages == count * 256ULL, "early reference sweep");
+    }
     const auto retries = log ? log->stats().direct_retries : 0;
     std::cout << mode << " MiB " << count << " MiB/s " << count * 1e9 / static_cast<double>(out.ns) << " commands "
               << io.commands << " data " << io.data_writes << " mean_KiB "
@@ -589,6 +733,10 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
               << static_cast<double>(io.flushes) / count << " installs " << installs << " queued " << queued
               << " retries " << retries << " commit_ms " << commit_ns / 1000000 << " install_ms "
               << install_ns / 1000000;
+    breakdown(io);
+    std::cout << " m0_switches " << switches << " pending_frames "
+              << (log ? log->stats().visible - log->stats().applied : 0);
+    std::cout << " first_ms " << first_ns / 1000000 << " sync_ms " << (model->sync() - before_sync) / 1000000;
     report("write", writes);
     if (mode == "rewrite")
     {
@@ -608,7 +756,20 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
                   << worst.install / 1000 << " writes " << w.data_writes << " meta " << w.metadata_writes << " reads "
                   << w.reads << " zone " << w.zone_commands << " flush " << w.flushes << '\n'
                   << std::flush;
+        if (mode == "clean" || mode == "churn")
+        {
+            check(!installs && !retries, "early placement on a funded stream");
+            check(writes.back() <= 200'000'000, "long stream checkpoint");
+        }
+        if (mode == "random" && count == 32768)
+        {
+            check(installs && queued, "no overlap with installer");
+        }
         scan(*log, *model, rig, count, ino);
+        if (workload)
+        {
+            drain(*log, guard, *model);
+        }
         return out;
     }
     if (log)
@@ -622,7 +783,15 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         std::cout << " inline_us " << static_cast<double>(model->sync() - start - out.ns) / 1000;
     }
     std::cout << '\n' << std::flush;
-    check(mode != "rewrite" || writes.back() <= 2'000'000'000, "rewrite stalled behind the backlog");
+    if (mode == "rewrite")
+    {
+        check(writes.back() <= 2'000'000'000, "rewrite stalled behind the backlog");
+        drain(*log, guard, *model);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            check(log->read(ino, i * 1_MiB, 1_MiB) == chunk, "wrong installed rewrite");
+        }
+    }
     return out;
 }
 } // namespace
@@ -646,11 +815,22 @@ try
         return 0;
     }
     const bool realtime = argc >= 3 && std::string_view(argv[2]) == "--realtime";
+    if (argc == 3 || (realtime && argc == 4))
+    {
+        const std::string_view scenario = argv[argc - 1];
+        if (scenario == "--clean" || scenario == "--churn" || (!realtime && scenario == "--random"))
+        {
+            const auto n = std::stoul(argv[1]);
+            check(n >= 64 && n <= 32768, "expected 64..32768 MiB");
+            measure(static_cast<unsigned>(n), scenario.substr(2), realtime);
+            return 0;
+        }
+    }
     const bool rewrite = argc == 5 && std::string_view(argv[4]) == "--rewrite";
     check(
         argc == 2 || (realtime && argc <= 4) || (rewrite && (realtime || std::string_view(argv[2]) == "--model")),
         "usage: shora_fs_log_stream MiB [--realtime [BACKLOG_PAGES] | (--model|--realtime) BACKLOG_PAGES --rewrite "
-        "| (--offset|--pending) KiB | --prelude BACKLOG_MiB]"
+        "| (--offset|--pending) KiB | --prelude BACKLOG_MiB | [--realtime] (--clean|--churn) | --random]"
     );
     const auto n = std::stoul(argv[1]);
     const auto backlog = argc >= 4 ? static_cast<unsigned>(std::stoul(argv[3])) : 0;

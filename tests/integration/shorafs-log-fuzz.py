@@ -649,6 +649,12 @@ class Run:
             events = os.pread(d.log.fileno(), 8 << 20, 0)
             if events.count(b" fold\n") > 1 and events.rsplit(b" fold\n", 1)[1].count(b" done\n") >= 2:
                 break
+            # A stream defers the fold. Pause until the first slice, then
+            # resume the stream while the others follow.
+            pause = time.monotonic() + 3
+            while i >= 16 and b" fold\n" not in events and time.monotonic() < pause:
+                time.sleep(.001)
+                events = os.pread(d.log.fileno(), 8 << 20, 0)
         d.close()
         d.log.seek(0)
         slices = []

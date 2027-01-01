@@ -159,6 +159,10 @@ struct logged_session::state
         std::uint64_t base_end = 0;
         std::uint32_t tree_root = shora_fs::none;
         std::map<std::uint64_t, dirty> pages{};
+        // One entry per inline page or visible piece of a direct span.
+        // A split shares the original extent and its CRC prefix states.
+        decltype(pages)::const_iterator lower_image(std::uint64_t offset) const;
+        bool has_image(std::uint64_t offset) const;
         // Disjoint page-aligned masks over the base. New images take precedence.
         std::map<std::uint64_t, std::uint64_t> holes{};
         // Outstanding clip records for this inode, in storage order.
@@ -207,16 +211,27 @@ struct logged_session::state
     std::uint64_t destination = 0, span_pages = 0, ticket_pages = 0, packed = 0;
     std::uint64_t soft_reserve = 0, zone_pages = 0;
 
-    // Keep the small-ring allowance and cap the number of page
-    // references, including hidden versions, on larger rings.
+    // Small rings keep their page allowance. A large ring can retain
+    // compact spans. Budget 128 bytes of CRC states per unit and four
+    // units per span for its map entry, descriptor and pin. Count
+    // hidden versions until verified retirement, just like data space.
     std::uint64_t reference_limit() const
     {
         return std::clamp<std::uint64_t>(config.segment_bytes * config.segments / page, 128_MiB / page, 2_GiB / page);
     }
 
-    std::uint64_t referenced = 0;
+    std::uint64_t reference_cost(std::uint64_t pages, std::size_t spans) const
+    {
+        if (config.segment_bytes * config.segments < 2_GiB)
+        {
+            return pages;
+        }
+        return std::min<std::uint64_t>(pages, (pages + 31) / 32 + 4 * spans);
+    }
+
+    std::uint64_t referenced = 0, reference_units = 0;
     std::uint64_t reference_tail = 0, reference_depth = 0;
-    bool pending_data = false;
+    std::uint64_t pending_pages = 0;
     std::uint64_t stream_ino = 0, stream_end = 0;
     std::mutex* request_mutex = nullptr;
     void (*handoff)() = nullptr;

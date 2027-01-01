@@ -97,9 +97,12 @@ with the log. Drain before downgrading a large log to a writer
 limited to 1,048,576 frames.
 
 Requests continue during background HDD checkpoints. The reference
-window counts superseded versions and scales with ring size from
-128 MiB to 2 GiB. With 64 MiB left the worker can install mappings
-alone, retaining hot pages.
+window counts superseded versions. Below 2 GiB of usable ring it
+covers the ring size or 128 MiB, whichever is larger. Larger rings
+[charge spans and checksum states](rfcs/0047-durable-write-back-log.md#large-writes).
+A [stream](shorafs-logged.md#streams-after-small-files) can defer
+namespace installation until 200 ms idle. The worker can still install
+mappings under pressure while retaining hot pages.
 While inline data is pending, direct writes leave room in this window
 for later requests. Retiring the inline prefix releases this allowance
 even before the oldest reference retires.

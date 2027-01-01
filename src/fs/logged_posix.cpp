@@ -217,6 +217,26 @@ void logged_session::touch_access(std::uint64_t ino)
     }
 }
 
+auto logged_session::state::inode::lower_image(std::uint64_t offset) const -> decltype(pages)::const_iterator
+{
+    const auto it = pages.lower_bound(offset);
+    if (it != pages.begin())
+    {
+        const auto before = std::prev(it);
+        if (before->second.direct && offset < before->first + before->second.length)
+        {
+            return before;
+        }
+    }
+    return it;
+}
+
+bool logged_session::state::inode::has_image(std::uint64_t offset) const
+{
+    const auto it = lower_image(offset);
+    return it != pages.end() && it->first <= offset;
+}
+
 void logged_session::state::inode::mask(std::uint64_t start, std::uint64_t end, const std::function<void()>& visit)
 {
     auto it = holes.lower_bound(start);
@@ -285,11 +305,15 @@ std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t 
         }
         pos = stop;
     }
-    for (auto it = node.pages.lower_bound(start); it != node.pages.end() && it->first < end; ++it)
+    for (auto it = node.lower_image(start); it != node.pages.end() && it->first < end; ++it)
     {
-        if (!mapped(node, it->first))
+        const auto stop = std::min(end, it->first + std::max(page, it->second.length));
+        for (auto pos = std::max(start, it->first); pos < stop; pos += page)
         {
-            bytes += page;
+            if (!mapped(node, pos))
+            {
+                bytes += page;
+            }
         }
     }
     valid(bytes <= node.info.allocated);
@@ -316,7 +340,7 @@ std::optional<std::uint64_t> logged_session::seek(
     {
         bool hole = false;
         auto stop = std::min(size, node.next_boundary(offset, hole));
-        auto image = node.pages.lower_bound(aligned(offset));
+        auto image = node.lower_image(aligned(offset));
         if (image != node.pages.end() && image->first <= offset)
         {
             const auto end = image->first + image->second.length;

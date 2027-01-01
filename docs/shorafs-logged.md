@@ -249,8 +249,9 @@ per live image, a 16 MiB pending log group and a 16 MiB direct
 queue. At 25 slots per distinct rewrite the 393,216-page arena
 can fund at most 377,487 such images even before base allocations.
 Keep the default 131,072 file and 8,192 checksum clean cache limits.
-The reference window including hidden data is at most 524,288 pages
-of addresses and checksum state.
+The [reference window](rfcs/0047-durable-write-back-log.md#large-writes)
+charges up to 524,288 units including hidden versions. A one-span
+MiB costs 12 units, including eight for its page CRC states.
 
 One installer holds up to 64 MiB each of replay images and packed
 data, up from 16 MiB. The native writeback budget stays at 256 MiB.
@@ -657,7 +658,7 @@ Reserve offsets before admission. Sleep until each member command
 completes and include host scheduling in the wall time. Both drivers
 check that direct and buffered streams reach 90% of stage.
 
-One 32 GiB run on a shared host. Rates include final sync.
+One earlier 32 GiB run on a shared host. Rates include final sync.
 
 | Driver | Stage MiB/s | Direct MiB/s | Buffered MiB/s | Direct / buffered installs |
 |---|---:|---:|---:|---:|
@@ -673,6 +674,68 @@ Absolute threaded rates depend on callback order and host load.
 
 Use `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 4096`
 for mounted file members, a concurrent sync writer and remount checks.
+
+## Streams after small files
+
+Run `shora_fs_log_stream 32768` with `--clean`, `--churn` or
+`--random` on the [FIFO model](#timed-streams). Use one 4 GiB leg.
+Churn creates, rewrites and renames 5,000 one-page files, draining
+every 500. Delete them all, draining halfway. Leave 2,500 committed
+unlinks at stream start. Random adds one 4 KiB write per MiB to
+another file. The rewrite uses `3072 --model 196608 --rewrite` over
+the first 3 GiB of a 32 GiB file with 759 MiB dirty. Seed and replay
+use the same clock. The driver samples drive load on service checks.
+
+Baseline at `8c922a5` and changed writer, same workloads. Write rates
+include final sync. Scan checks every MiB before forcing installation.
+
+| Workload | MiB/s | Max write ms | Installs during write | Scan MiB/s |
+|---|---:|---:|---:|---:|
+| Clean | 469 / 487 | 232 / 156 | 16 / 0 | 851 / 851 |
+| Churn | 464 / 485 | 265 / 193 | 18 / 0 | 851 / 851 |
+| Random | 378 / 411 | 381 / 361 | 65 / 37 | 761 / 824 |
+| Rewrite | 83 / 479 | 904 / 122 | 89 / 0 | |
+
+After churn the first GiB fell from 2.509 to 2.076 s. Each mirrored
+pair already writes concurrently. An 8 MiB batch gives each drive
+4 MiB. The first checkpoint makes the new extents durable before
+the log body. Installing their mappings needs another verified
+checkpoint before floor release. The bound array uses checkpoints
+without a separate stripe journal commit.
+
+At 250 MiB/s per drive, two copies cost 65.536 s of the 70.63 / 67.59 s
+after churn. Mean additional service per drive in seconds follows.
+
+| Seeks | Commands | Flush | FUA | Zone management | Metadata and reads | Log and imbalance |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2.98 / 0.80 | 0.88 / 0.85 | 0.52 / 0.11 | 0.31 / 0.07 | 0.16 / 0.07 | 0.20 / 0.13 | 0.05 / 0.03 |
+
+Member zero crossed between the outer conventional area and data
+37 / 15 times. Other seeks include checkpoint verification. A full
+log group without the 4 GiB data threshold reached 489 MiB/s with
+a 226 ms maximum. Forced installation after the scan took 0.09 / 1.58 s.
+The changed rewrite left 199,680 frames, taking 19.66 s to install
+after an independent sync. The mixed workload still pays for page
+deadlines. Its longest write covered 125 ms of commit and 236 ms
+of installation. These service times exclude host contention and FUSE.
+
+A separate 4 GiB `--realtime --churn` pair gave 140 / 230 MiB/s.
+Maximum write fell from 8,135 to 358 ms, p99 guard acquisition from
+372 to 84 ms. Neither paced. Worker retirement took 9.27 / 0.07 s.
+Waits overlap across 16 clients. This sparse simulator checks zero
+payloads again on flush. Final sync took 284 / 3,529 ms on the shared
+host. These times cannot apportion a hardware stall.
+
+A 1 GiB clean trace counted 393,353 / 132,233 scalar allocations.
+Each MiB still needs 256 page CRC extensions and 16 native shard
+checksums. Sampling every 32nd call with the thread CPU clock gave
+about 0.27 / 0.32 s per GiB in CRC routines and 0.13 s in allocation
+on both builds. These CPU costs overlap device service.
+
+For mounted file members run `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 32768 --sequence churn`.
+Use `clean` or `random` for the other streams. The mounted churn leaves
+all installation to the worker. Check request counts for kernel splits
+and use the reported guard waits and path times alongside client latency.
 
 ## Cost of one edit
 

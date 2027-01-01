@@ -815,12 +815,12 @@ Inline writes do not wait for this queue.
 
 While inline data is pending, pace direct writes over the frames from
 H through the last reference. Divide the reference window by the peak
-depth in frames plus 16,384, capped at two pages per frame. Withhold
+depth in frames plus 16,384, capped at two units per frame. Withhold
 that share for each pending frame through the reference. Later inline
 writes cannot extend this wait. All versions keep their actual charges
 and pins until retirement.
 
-In the last 64 MiB allow a sweep even without a cold batch.
+In the last 16,384 units allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without
 appending their data again.
 
@@ -854,8 +854,9 @@ appending their data again.
    the old charges. An erased page is already readable
    on disk. Drop shadows through K. Each frame counts charges it
    transferred to successors. Subtract only untransferred charges and
-   remaining copy obligations. Count direct pages against the slice
-   limit too. Look up the inode anew after each yield. Unlink or
+   remaining copy obligations. Charge one visit for an intact direct
+   span on a large mounted ring, otherwise count its pages.
+   Look up the inode anew after each yield. Unlink or
    replacement can remove it. Drop its physical pins with the record
    after erasing the last matching page. Return reference, page, slot
    and frame credits together after the last slice.
@@ -1022,9 +1023,18 @@ native FIFO before its submitting thread drives member completions
 outside the request mutex. New requests may submit during completion.
 Zone boundaries use the synchronous native wrapper. The native FIFO
 groups up to 8 MiB and can [defer CLOSE](../shorafs-band-close.md)
-between batches. Allow up to 17 spans per request. Bound uninstalled
-references by the usable ring size, with a minimum of 128 MiB and a
-maximum of 2 GiB of referenced data. The session excludes collection
+between batches. Allow up to 17 spans per request. On a mount, let
+two callbacks complete native batches concurrently. Before admitting
+another direct write outside installation, commit a group already
+covering 4 GiB of direct data to bound native checksum work.
+
+Keep one overlay entry per visible piece of a direct span. Splits
+share the immutable original extent and its page CRC states. Below
+2 GiB of usable ring charge one unit per page, with a window of the
+ring size in pages or 32,768 units, whichever is larger. Otherwise
+allow 524,288 units. Charge four per span plus one per 32 pages
+rounded up, capped at the original page count per record. Physical
+page and index reservations still apply. The session excludes collection
 while any records remain and holds band pins for references, including
 hidden versions. Only inline images can be carried forward.
 
