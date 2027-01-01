@@ -6,7 +6,7 @@ needed 496 MiB. The [mount study](shorafs-namespace.md) measures the
 separate cost of the full inode and directory indexes, which remain
 resident. This change affects open directories and emptiness checks.
 
-## What a handle sees
+## What an ordinary handle sees
 
 A handle keeps the entry order at open time. Offset zero begins with
 `.` and `..`. Later offsets are the number of entries already consumed.
@@ -15,10 +15,11 @@ a prior cookie reads the same inode, type and name, even if a different
 inode now uses that name. Moving a directory preserves the old parent
 in existing handles. New handles see the new parent.
 
-The [FUSE frontend](../apps/shorafs/main.cpp) uses plain readdir.
-libfuse takes just the name, inode and file type for each entry. Size,
-ownership and timestamps still come from fresh lookup and getattr.
-The C++ list API continues to return a full owning copy.
+By default the [FUSE frontend](../apps/shorafs/main.cpp) sends just
+the name, inode, type and cookie. [Kernel caching](shorafs-posix.md#kernel-cache)
+also allows READDIRPLUS with live attributes. On writable logged
+mounts with that option, offset zero starts a new view. The C++ list
+API continues to return a full owning copy.
 
 The [cursor implementation](../src/fs/directory.cpp) runs under the
 same owner lock as namespace operations. The first open walks the

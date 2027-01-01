@@ -40,7 +40,7 @@ filesystem format.
 | set-ID on write and chown | Format 3 clears both bits on regular-file content edits and owner or group updates, even for privileged writers. Buffered data shows the cleared bits before publication. | Ordinary write errors, EPERM for denied chown | No on Format 3 |
 | Component and size limits | Names use 1–255 bytes. File sizes extend to 2^63 − 1 bytes. Linux also enforces path and process limits. | ENAMETOOLONG for oversized components, EFBIG for overflowing writes and range ends, EINVAL for negative sizes | No to enforce |
 | Sparse files | Seek past EOF then write, or extend with truncate. Holes read as zeros. Block counts use 512-byte units and exclude unmapped pages. | ENOSPC for data, metadata or an edit too large for the journal | No |
-| readdir during mutation | A handle keeps its opening view and ordinal cookies including dot entries. Reopen to see changes. The bounded read-only mount uses descending inode order. | EINVAL for a negative offset | No |
+| readdir during mutation | Ordinal cookies include dot entries. Writable logged mounts with `--kernel-cache` start a new view at offset zero. Other handles keep their opening view. The bounded read-only mount uses descending inode order. | EINVAL for a negative offset | No |
 | fsync, fdatasync, directory fsync | An ordinary writable session drains both write windows and flushes the array. With `--write-log`, commit the visible prefix on every leg. Read-only sync checks liveness. No per-descriptor error queue. Close is not a barrier. | ENOSPC on a failed drain, EIO on corruption, device or poisoned-array failure, EBUSY on a resource conflict | No |
 
 ## Kernel cache
@@ -64,7 +64,35 @@ On writable Format 3, add `--no-open` to `--kernel-cache` to use the same
 OPEN shortcut for readers and writers. This needs NO_OPEN_SUPPORT and
 no `--read-ahead`. Otherwise writable mounts keep OPEN and RELEASE.
 Format 2 needs open counts to refuse removal. Writable directories
-always keep distinct handles for their opening snapshots.
+keep OPENDIR and RELEASEDIR. Returning ENOSYS would give every stream
+handle zero and both cache flags on [6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L128-L170)
+and [7.3](https://github.com/torvalds/linux/blob/v7.3/fs/fuse/file.c#L134-L185).
+
+With a writable log, one handle per nonempty directory can use
+FOPEN_CACHE_DIR. Other handles keep the pages with FOPEN_KEEP_CACHE
+but use private views. The daemon tracks the owner and cache state
+until directory removal or unmount. An empty directory can have a
+long-lived sync handle without taking the cache. A cache hit can hide
+the start of a pass, so even the owner saves a view at open. READDIR
+and READDIRPLUS at zero replace it. Nonzero cookies, including seekdir
+and fallback after page reclaim, resume the saved view.
+
+[6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/readdir.c#L445-L600)
+and [7.3](https://github.com/torvalds/linux/blob/v7.3/fs/fuse/readdir.c#L496-L653)
+check version and mtime at zero only for a complete cache. An unfinished
+prefix can survive close and accept a different suffix at the same ordinal.
+Before the first edit with an active owner, the daemon invalidates the
+clean directory pages, including those of a moved directory for `..`.
+If the notification fails, the edit returns EIO.
+[Iteration](https://github.com/torvalds/linux/blob/v7.3/fs/readdir.c#L87-L120)
+holds the shared inode lock. [Create](https://github.com/torvalds/linux/blob/v6.18/fs/namei.c#L3891-L3895)
+and [rename](https://github.com/torvalds/linux/blob/v7.3/fs/namei.c#L6142-L6168)
+exclude it. A removed directory returns ENOENT. With no owner the next
+cache opener omits KEEP_CACHE once, dropping the pages on
+[6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c#L1688-L1716)
+and [7.3](https://github.com/torvalds/linux/blob/v7.3/fs/fuse/dir.c#L1900-L1928).
+A missing first page prevents reuse. An incomplete cache can keep
+missing until Linux resets it or evicts the inode.
 
 [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c)
 counts LOOKUP, CREATE and MKNOD entries. A live non-dot
@@ -109,7 +137,7 @@ also stops after ENOSYS, including probes for `security.capability`.
 | Change | Coherence rule |
 |---|---|
 | Create, mknod, mkdir, unlink, rmdir, rename, replacement and exchange | [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c) updates dentries and expires parent attributes and affected ctimes. Unlink and replacement drop the victim's link count. Format 3 open victims retain their pages and report zero links. |
-| Directory snapshots | Only read-only mounts share the kernel listing cache. Adaptive READDIRPLUS returns live attributes only for matching inode, parent and name. Dot entries and stale snapshot names keep their cookies and carry node ID zero. Only returned live children gain lookup references. Bounded read-only mounts use plain READDIR to avoid a cold stat per name. |
+| Directory snapshots | Adaptive READDIRPLUS returns live attributes only for matching inode, parent and name. Dot entries and stale snapshot names keep their cookies and carry node ID zero. Only returned live children gain lookup references. A directory cache hit refreshes neither names nor attributes in the lookup cache. Bounded read-only mounts use plain READDIR to avoid a cold stat per name. |
 | Reuse | Metadata slots are reusable. Inode numbers increase with overflow checking, so generation 1 is sufficient within a connection. A remount starts with empty kernel caches. |
 | Reads and listings | Format 3 retains relatime on daemon reads, including read-ahead, and listings. Linux expires atime on these requests. A page hit alone cannot advance it. Read-only mounts never update it. |
 | chmod, chown, utimens, truncate and O_TRUNC | SETATTR replies carry the resulting mode, size and timestamps. Atomic truncate in OPEN is disabled. Linux truncates the page cache. Regular files with set-ID bits get zero attribute lifetime on writable mounts because content edits can clear both bits. |

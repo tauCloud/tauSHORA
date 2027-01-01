@@ -153,3 +153,91 @@ for f in 3 4; do
     python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --format "$f"
 done
 ```
+
+## Logged Format 3
+
+A short directory page records the end cookie on that open handle.
+Rewind still checks live names and attributes. A late FORGET now dates
+its orphan removal. The first name admitted behind a frozen prefix gets
+its own 10 ms window. Previously it could inherit an expired deadline
+and start another checkpoint immediately. Explicit sync still commits
+the preceding edits.
+
+The following are before → after medians of 22 alternating runs per
+build, split equally between two CPU pairs on a shared host. Dispatch
+used four tmpfs file members, RAID10, one log file, 32 workers,
+`--kernel-cache --no-open` and 128 eight-file directories. CPU covers
+the daemon including maintenance. Wall time includes the Python driver
+and pipes. Packet counts are inputs. Linux can skip even the READ on a
+page hit. List includes one directory GETATTR, READDIRPLUS with checked
+attributes and an EOF probe between OPENDIR and RELEASEDIR.
+
+| Operation | Packets/op | CPU µs/op | Ops/s |
+|---|---:|---:|---:|
+| Warm list, directory | 5 | 69.1 → 55.1 | 6921 → 8581 |
+| Warm read, file | 1 | 25.0 → 23.0 | 21341 → 23802 |
+| Unlink, file | 2.125 | 40.1 → 38.4 | 15671 → 17494 |
+| Delete, module | 21 | 653.7 → 449.6 | 1612 → 1511 |
+| Mixed small, cycle | 8.125 | 251.4 → 191.5 | 3451 → 3718 |
+| Mixed write, MiB | 2.133 | 2410.6 → 2299.9 | 247 → 244 |
+
+Mixed small creates, writes, overwrites, renames, reads and removes.
+Mixed write interleaves 128 MiB of stream writes with 4 KiB overwrites.
+The mounted run uses the full parallel S6 streams. Rates were sensitive
+to scheduling. On one CPU, nine runs gave 2465 → 3197 deletes/s.
+
+In five separate I/O traces, delete took 414 → 280 log commits and
+2868 → 204 member reads for 256 directory syncs. Mixed small took
+170 → 45 commits and 996 → 196 reads for 16 syncs. The virtual run
+uses 4 KiB files and polls every 50 µs of simulated arrivals. With
+the last FORGET after each module sync in both builds, modeled member
+time fell from 2081 to 1332 ms across the tree. Remembering EOF cut
+child visits from 3072 to 1024. Warm list and read did no
+member I/O. These runs do not measure the physical mount.
+
+### Writable directory cache
+
+The [logged directory cache](shorafs-posix.md#kernel-cache) can save
+READDIRPLUS and the EOF request. S6 times child stats separately. Its
+file read loop also stats the parent, so a warm listing can need just
+OPENDIR and RELEASEDIR. Add GETATTR if the directory attributes expired
+or the preceding daemon listing invalidated atime. A cached rewind on
+the same handle can cost zero requests.
+
+These are separate dispatch medians over 11 alternating runs per case
+with the same geometry. The hit column assumes a complete resident
+listing and omits the two packets. Linux decides hits on a mount.
+
+| Directory fstat | Packets before → hit | CPU µs/list before → miss → hit | Lists/s before → miss → hit |
+|---|---:|---:|---:|
+| Cached | 4 → 2 | 43.5 → 57.4 → 22.6 | 12150 → 12657 → 24412 |
+| GETATTR | 5 → 3 | 59.3 → 50.2 → 32.2 | 8824 → 7758 → 13451 |
+
+Cached names do not renew the one-second child timeouts. For `ls -l`,
+an expired or evicted name can cost a LOOKUP per entry. A live name
+with stale attributes can need GETATTR. Large passes can outlast the
+timeout and adaptive READDIRPLUS can switch to plain READDIR.
+Unlink still needs UNLINK and one FSYNCDIR per eight files in S6.
+Final FORGET pins down when an open victim can be reclaimed. Linux
+can delay or batch it.
+
+Build with tests, benchmarks and shorafs enabled. Use the same drivers
+and dispatch instrumentation on both builds. Run timing, callback CPU
+and I/O traces separately. Use `--warm-attrs` alone for the four-packet
+case. The last three commands require FUSE.
+
+```sh
+xmake -P . -j 3 shora shorafs shorafs_dispatch shora_fs_log_names
+bin=bld/linux/x86_64/release
+b=tests/integration/shorafs-log-names.py
+"$bin/shora_fs_log_names"
+python3 "$b" "$bin" --count 128
+python3 "$b" "$bin" --count 128 --profile cpu
+python3 "$b" "$bin" --count 128 --profile io
+python3 "$b" "$bin" --count 128 --cache-hit
+python3 "$b" "$bin" --count 128 --cache-hit --warm-attrs
+python3 tests/integration/shorafs-log-readdir.py "$bin"
+python3 tests/integration/shorafs-log-readdir.py "$bin" --mounted
+python3 "$b" "$bin" --mounted
+python3 "$b" "$bin" --mounted --profile io
+```

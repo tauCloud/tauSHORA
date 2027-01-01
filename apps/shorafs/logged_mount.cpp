@@ -104,9 +104,9 @@ void logged_mount::rmdir(const std::string& name, std::uint64_t parent)
 
 void logged_mount::unlink(const std::string& name, std::uint64_t parent, bool keep)
 {
-    const auto old = lookup(name, parent);
+    const auto old = keep ? std::nullopt : lookup(name, parent);
     session_.unlink(name, parent, keep);
-    if (old && !keep)
+    if (old)
     {
         cache_.retire(old->ino);
     }
@@ -120,9 +120,9 @@ void logged_mount::rename(
     bool keep
 )
 {
-    const auto old = lookup(to, dest);
+    const auto old = keep ? std::nullopt : lookup(to, dest);
     session_.rename(from, to, parent, dest, keep);
-    if (old && !keep && (from != to || parent != dest))
+    if (old && (from != to || parent != dest))
     {
         cache_.retire(old->ino);
     }

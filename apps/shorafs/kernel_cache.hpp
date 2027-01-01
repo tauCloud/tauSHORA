@@ -1,4 +1,5 @@
 #pragma once
+#include <tau/shora/base/base.hpp>
 
 #include <cerrno>
 #include <condition_variable>
@@ -6,11 +7,82 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include <fuse_lowlevel.h>
 
 namespace tau::shora::cli
 {
+// Linux shares directory pages by inode, but resumes from an ordinal
+// in the handle's view on a cache miss. Only one handle may use them.
+// All calls hold the request guard.
+class directory_cache
+{
+    struct slot
+    {
+        std::uint64_t owner = 0;
+        bool populated = false;
+    };
+
+    std::unordered_map<fuse_ino_t, slot> entries_;
+
+public:
+    void claim(fuse_ino_t ino, fuse_file_info& file)
+    {
+        const auto [it, first] = entries_.try_emplace(ino);
+        auto& entry = it->second;
+        if (entry.owner)
+        {
+            return;
+        }
+        // If an edit happened between owners, fuse_dir_open drops the
+        // previous pages before this new handle can use the cache.
+        file.keep_cache = first || entry.populated;
+        file.cache_readdir = true;
+        entry.owner = file.fh;
+    }
+
+    void start(fuse_ino_t ino, std::uint64_t handle)
+    {
+        const auto it = entries_.find(ino);
+        if (it != entries_.end() && it->second.owner == handle)
+        {
+            it->second.populated = true;
+        }
+    }
+
+    void release(fuse_ino_t ino, std::uint64_t handle)
+    {
+        const auto it = entries_.find(ino);
+        if (it != entries_.end() && it->second.owner == handle)
+        {
+            it->second.owner = 0;
+        }
+    }
+
+    void removed(fuse_ino_t ino)
+    {
+        entries_.erase(ino);
+    }
+
+    // A partial fill survives close and has no version check at rewind.
+    // With an active owner drop its pages before the first edit, while
+    // the VFS excludes getdents. Directory pages cannot start writeback.
+    void invalidate(fuse_session* session, fuse_ino_t ino)
+    {
+        const auto it = entries_.find(ino);
+        if (it != entries_.end() && it->second.populated)
+        {
+            if (it->second.owner)
+            {
+                const int rc = fuse_lowlevel_notify_inval_inode(session, ino, 0, 0);
+                require(!rc, errc::io, "directory cache invalidation failed");
+            }
+            it->second.populated = false;
+        }
+    }
+};
+
 // A range copy need not expire the source atime in Linux. A dirty
 // MAP_SHARED page can reach us without a corresponding write(2) at all.
 // Both operations return a byte count. Hand off the reply as well, so

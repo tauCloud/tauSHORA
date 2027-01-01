@@ -2124,6 +2124,9 @@ void directory_work()
         check(fs.stats().directory_visits - start <= 2, "walked a gap in an old view");
     };
     old();
+    const auto eof = fs.stats().directory_visits;
+    fs.read_directory(1, 7, 3, out);
+    check(out.empty() && fs.stats().directory_visits == eof, "walked the saved suffix at EOF");
     auto visits = fs.stats().directory_visits;
     std::size_t pos = 0;
     do
@@ -2135,6 +2138,7 @@ void directory_work()
         visits = current;
     } while (!out.empty());
     check(pos == count + 5, "short paged listing");
+    check(visits - eof == count + 3, "walked the final page twice");
     const auto start = fs.stats();
     check(fs.lookup("base")->ino != 2 && fs.stat(2)->name == "z", "wrong replacement");
     fs.rename("z", "target");
@@ -2157,6 +2161,9 @@ void directory_work()
     check(step.edits && slices >= 2 * (count / 128) - 1, "unsliced namespace retirement");
     fs.drain();
     old();
+    const auto end = fs.stats().directory_visits;
+    fs.read_directory(1, 8, pos, out);
+    check(out.empty() && fs.stats().directory_visits == end, "lost EOF across a namespace change");
     fs.read_directory(1, 8, pos - 1, out);
     check(out.size() == 1 && out.front().name == "z" && out.front().ino == 2, "stale last cookie");
     fs.close_directory(1, 7);
@@ -2844,6 +2851,38 @@ void batch_triggers()
     stamp = 10'000'000;
     check(fs.needs_service() && fs.background_step(guard).edits, "missed namespace deadline");
     check(fs.stats().committed == fs.stats().visible, "namespace group still volatile");
+
+    // FORGET may arrive after the unlink has already been installed.
+    // The internal removal starts a new group just like a named removal.
+    const auto ino = fs.create("held").ino;
+    fs.unlink("held", session::root, true);
+    fs.drain();
+    stamp += 60'000'000'000;
+    fs.reclaim(ino);
+    check(!fs.stat(ino) && fs.service_delay_ms() == 10, "reclaim started an expired group");
+    check(!fs.background_step(guard).edits && fs.stats().committed < fs.stats().visible, "early reclaim commit");
+    fs.create("next");
+    fs.sync();
+    check(fs.stats().committed == fs.stats().visible, "sync missed a reclaim group");
+
+    // The name arriving during member I/O belongs to the next group.
+    bool arrived = false;
+    auto& hook = disk.rig.metadata.simulated.front()->before_write;
+    hook = [&]
+    {
+        if (!std::exchange(arrived, true))
+        {
+            check(!guard.owns_lock(), "installer kept the request guard");
+            const std::scoped_lock request(mutex);
+            fs.create("suffix");
+        }
+    };
+    stamp += 10'000'000;
+    check(fs.background_step(guard).edits && arrived, "missed reclaim deadline");
+    hook = {};
+    check(fs.service_delay_ms() == 10, "name inherited an expired deadline");
+    stamp += 10'000'000;
+    check(fs.background_step(guard).edits && !fs.needs_service(), "missed suffix deadline");
 
     // Heat may delay placement, never the first unsynced frame. Keep
     // rewriting the page until one millisecond before the group expires.

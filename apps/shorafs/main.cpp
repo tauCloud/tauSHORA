@@ -74,10 +74,24 @@ struct session_state
     bool no_open = false;
     bool no_opendir = false;
     fuse_ino_t shared_directory = 0;
+    cli::directory_cache directories{};
     bool uring = false;
     cli::attribute_replies* replies = nullptr;
 
     static constexpr double lifetime = 1;
+
+    bool cached_directories() const
+    {
+        return logged && kernel_cache && fs.writable();
+    }
+
+    void changing(fuse_ino_t ino)
+    {
+        if (cached_directories())
+        {
+            directories.invalidate(session, ino);
+        }
+    }
 
     double attribute_timeout(const shora_fs::file& file) const
     {
@@ -750,6 +764,7 @@ void callbacks<State>::create_file(fuse_req_t req, fuse_ino_t parent, const char
                 return fuse_reply_err(req, EEXIST);
             }
             auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, false);
+            state.changing(parent);
             const auto file = state.fs.create(name, parent, attrs);
             if (!fi)
             {
@@ -798,6 +813,13 @@ void callbacks<State>::read_directory(fuse_req_t req, fuse_ino_t ino, size_t siz
             {
                 return fuse_reply_err(req, EINVAL);
             }
+            if (!off && state.cached_directories())
+            {
+                // At zero a kernel hit starts a pass without calling us.
+                // On a miss, refresh both the saved names and the parent.
+                state.fs.open_directory(ino, fi->fh);
+                state.directories.start(ino, fi->fh);
+            }
             // With no OPENDIR there is no RELEASEDIR either. Keep at most
             // one immutable view (or bounded cursor) under the guard. A
             // different stream can resume from its ordinal cookie alone.
@@ -811,7 +833,7 @@ void callbacks<State>::read_directory(fuse_req_t req, fuse_ino_t ino, size_t siz
                 state.fs.open_directory(ino, 0);
                 state.shared_directory = ino;
             }
-            std::vector<char> buf(size);
+            std::vector<char> buf;
             std::size_t used = 0;
             std::vector<shora_fs::directory_entry> files;
             std::vector<fuse_ino_t> lookups;
@@ -823,6 +845,8 @@ void callbacks<State>::read_directory(fuse_req_t req, fuse_ino_t ino, size_t siz
                 {
                     break;
                 }
+                // An EOF probe needs no reply storage.
+                buf.resize(size);
                 for (const auto& file : files)
                 {
                     auto* out = buf.data() + used;
@@ -1077,6 +1101,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     return fuse_reply_err(req, EEXIST);
                 }
                 auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, true);
+                state.changing(parent);
                 auto e = entry(state, state.fs.mkdir(name, parent, attrs));
                 return fuse_reply_entry(req, &e);
             },
@@ -1102,7 +1127,9 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 {
                     return fuse_reply_err(req, ENOTEMPTY);
                 }
+                state.changing(parent);
                 state.fs.rmdir(name, parent);
+                state.directories.removed(f->ino);
                 return fuse_reply_err(req, 0);
             },
             true
@@ -1129,13 +1156,31 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 }
                 fi->fh = ++state.handle;
                 state.fs.open_directory(ino, fi->fh);
-                // The kernel cache is shared by all handles of one inode.
-                // Only immutable directory snapshots are interchangeable.
                 fi->cache_readdir = state.kernel_cache && !state.fs.writable();
                 fi->keep_cache = fi->cache_readdir;
+                if (state.cached_directories())
+                {
+                    // Opening a second stream without KEEP_CACHE would
+                    // evict the owner's pages. Leave handles opened on an
+                    // empty directory for setup and fsync out of contention.
+                    fi->keep_cache = true;
+                    try
+                    {
+                        if (!state.fs.directory_empty(ino))
+                        {
+                            state.directories.claim(ino, *fi);
+                        }
+                    }
+                    catch (...)
+                    {
+                        state.fs.close_directory(ino, fi->fh);
+                        throw;
+                    }
+                }
                 int rc = fuse_reply_open(req, fi);
                 if (rc < 0)
                 {
+                    state.directories.release(ino, fi->fh);
                     state.fs.close_directory(ino, fi->fh);
                 }
                 return rc;
@@ -1148,6 +1193,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
             req,
             [&](mount_state& state)
             {
+                state.directories.release(ino, fi->fh);
                 state.fs.close_directory(ino, fi->fh);
                 fuse_reply_err(req, 0);
             },
@@ -1468,12 +1514,30 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 }
                 bool keep = false;
                 auto victim = state.fs.lookup(to, other);
+                const auto changing = [&]
+                {
+                    state.changing(parent);
+                    if (parent != other)
+                    {
+                        state.changing(other);
+                        // The moved directory's own ".." changes too.
+                        if (source->directory)
+                        {
+                            state.changing(source->ino);
+                        }
+                        if (flags == RENAME_EXCHANGE && victim->directory)
+                        {
+                            state.changing(victim->ino);
+                        }
+                    }
+                };
                 if (flags == RENAME_EXCHANGE)
                 {
                     if (!victim)
                     {
                         return fuse_reply_err(req, ENOENT);
                     }
+                    changing();
                     state.fs.exchange(source->ino, victim->ino);
                     return fuse_reply_err(req, 0);
                 }
@@ -1503,7 +1567,12 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                         keep = false;
                     }
                 }
+                changing();
                 state.fs.rename(from, to, parent, other, keep);
+                if (victim && victim->directory && victim->ino != source->ino)
+                {
+                    state.directories.removed(victim->ino);
+                }
                 if (keep)
                 {
                     state.refs.add_unlinked(victim->ino);
@@ -1534,6 +1603,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 {
                     return fuse_reply_err(req, EBUSY);
                 }
+                state.changing(parent);
                 state.fs.unlink(name, parent, keep);
                 if (keep)
                 {

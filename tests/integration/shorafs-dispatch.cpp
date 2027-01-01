@@ -1,6 +1,7 @@
 // Test transport for shorafs-kernel-cache.py. Only the shorafs_dispatch
 // target substitutes pipes for the mount. libfuse runs its regular loop.
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
+#include <tau/shora/device/file_device.hpp>
 #include "../../apps/shorafs/logged_mount.hpp"
 
 #include <array>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -147,6 +149,7 @@ void delay_barrier()
 }
 
 const char* const trace_leg = std::getenv("SHORAFS_TRACE_LEG");
+const bool costs = std::getenv("SHORAFS_DISPATCH_COST") != nullptr;
 thread_local unsigned long long packet = 0;
 const auto leg = []() noexcept
 {
@@ -157,6 +160,23 @@ const auto leg = []() noexcept
     }
     return file;
 }();
+
+bool on_leg(int fd)
+{
+    struct stat file{};
+    return !::fstat(fd, &file) && file.st_dev == leg.st_dev && file.st_ino == leg.st_ino;
+}
+
+long long cpu_ns()
+{
+    timespec time{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
+    return time.tv_sec * 1'000'000'000LL + time.tv_nsec;
+}
+
+// On a single leg the body flush identifies a commit. Publishing
+// either head (including a floor release) does not count again.
+thread_local bool body = false;
 } // namespace
 
 // Single-leg packet experiment. The first leg runs on the caller.
@@ -231,6 +251,11 @@ bool wait_for_driver(int fd, const char* variable)
 
 ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
 {
+    if (costs && trace_leg && on_leg(fd))
+    {
+        constexpr auto first = tau::shora::file_device::data_offset + 2 * tau::shora::write_log::block_bytes;
+        body = std::cmp_greater_equal(offset, first);
+    }
     // The remap test arms this before mount. Let recovery flush the
     // certificates and stop at the first write to the spare.
     return !wait_for_driver(fd, "SHORAFS_TEST_WRITE") || fail_member(fd, "write") ? -1
@@ -248,6 +273,10 @@ ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int fla
 
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {
+    if (costs && trace_leg)
+    {
+        tau::shora::cli::trace_wait(on_leg(fd) ? "log_read" : "drive_read");
+    }
     // Arm a data shard or a metadata page independently after mount.
     if ((size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
         || (size == 4096 && !wait_for_driver(fd, "SHORAFS_TEST_METADATA")))
@@ -263,9 +292,8 @@ int dispatch_sync(int fd)
     using tau::shora::cli::trace_wait;
     if (trace_leg)
     {
-        struct stat file{};
-        const bool log = !::fstat(fd, &file) && file.st_dev == leg.st_dev && file.st_ino == leg.st_ino;
-        trace_wait(log ? "log" : "member");
+        trace_wait(on_leg(fd) ? (body ? "commit" : "log") : "member");
+        body = false;
     }
     const auto result = !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "flush") ? -1 : real_sync(fd);
     const auto saved = errno;
@@ -305,6 +333,11 @@ int dispatch_mount(fuse_session* session, const char* directory)
     };
     io.read = [](int, void* data, std::size_t size, void*) -> ssize_t
     {
+        static thread_local long long start = 0;
+        if (costs && packet)
+        {
+            std::fprintf(stderr, "cpu %llu %lld\n", packet, cpu_ns() - start);
+        }
         packet = 0;
         static thread_local profile timing;
         if (measure)
@@ -333,9 +366,13 @@ int dispatch_mount(fuse_session* session, const char* directory)
             return -1;
         }
         std::memcpy(data, &length, sizeof(length));
-        if (trace_leg && length >= 16)
+        if ((trace_leg || costs) && length >= 16)
         {
             std::memcpy(&packet, static_cast<char*>(data) + 8, sizeof(packet));
+            if (costs)
+            {
+                start = cpu_ns();
+            }
         }
         if (measure && length >= 8)
         {

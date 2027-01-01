@@ -2736,7 +2736,9 @@ void logged_session::state::submit(
         }
         // With no dirty images there is no page deadline. Coalesce
         // metadata for 10 ms or a reference stream for its idle window.
-        if (records.size() == 1 || !tx.direct.empty())
+        // The first name behind a frozen prefix starts its own window.
+        // Inheriting the expired one can trigger a turn on every arrival.
+        if (records.size() == 1 || (before == installing && !records.back().ino) || !tx.direct.empty())
         {
             idle_ms = millis(tx.time) + (tx.direct.empty() ? 10 : 200);
         }

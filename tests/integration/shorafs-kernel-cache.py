@@ -73,7 +73,7 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
                     length = unpack_from("I", buf)[0]
             return bytes(buf)
 
-        def request(op, ino, data=b"", error=0, invalidate=None, uid=None, wait=True):
+        def request(op, ino, data=b"", error=0, invalidate=None, uid=None, wait=True, invalidate_dirs=()):
             nonlocal seq
             seq += 1
             sender = os.getuid() if uid is None else uid
@@ -87,6 +87,9 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
             if invalidate is not None:
                 notice = receive()
                 require(notice == pack("IiQQqq", 40, 2, 0, invalidate, -1, 0), f"inval_inode {notice!r}")
+            for directory in invalidate_dirs:
+                notice = receive()
+                require(notice == pack("IiQQqq", 40, 2, 0, directory, 0, 0), f"directory invalidation {notice!r}")
             buf = receive()
             if error is None:
                 return unpack_from("i", buf, 4)[0]
@@ -302,7 +305,7 @@ def dispatch_test(fs, members, root, workers, version, logs):
         send(47, a, pack("7Q", fh, 0, b, out, 0, PAGE, 0), invalidate=a)
         require(send(15, b, read(out)) == b"c" * PAGE, "copy data")
         view, flags = open_reply(send(27, 1, open_dir))
-        require(flags == 0, "writable snapshots shared")
+        require(flags == (10 if logs else 0), "writable OPENDIR flags")
         listing = dict(entries(send(44, 1, read(view))))
         require(listing[b"."][0] == listing[b".."][0] == 0 and
                 listing[b"a"][:6] == (a, a, 3, 1, 1, int(not stage)), "plus dot entries, cookies or staged TTL")
@@ -311,8 +314,8 @@ def dispatch_test(fs, members, root, workers, version, logs):
         require(not short, "partial plus record")
         send(18, b, pack("QIIQ", out, os.O_RDWR, 0, 0))
         send(2, b, pack("Q", 1))  # drop CREATE, keep the plus reference
-        send(12, 1, pack("Q", 1) + b"a\0b\0")
-        old = dict(entries(send(44, 1, read(view))))
+        send(12, 1, pack("Q", 1) + b"a\0b\0", invalidate_dirs=(1,) if logs else ())
+        old = dict(entries(send(44, 1, read(view, offset=2))))
         require(old[b"a"][:2] == (0, a) and old[b"b"][:2] == (0, b), "stale plus entry")
         require(unpack_from("I", send(3, b, bytes(16)), 16 + 64)[0] == 0, "open victim link count")
         send(2, b, pack("Q", 1))
@@ -403,16 +406,16 @@ def dispatch_test(fs, members, root, workers, version, logs):
         send(47, ino, pack("7Q", 0, 0, created, writer, 0, PAGE, 0), invalidate=ino)
         require(send(15, created, read(writer)) == b"m" * PAGE, "CREATE copy")
         view, flags = open_reply(send(27, 1, open_dir))
-        require(view and flags == 0, "writable directory lost its handle")
+        require(view and flags == (10 if logs else 0), "writable directory lost its handle")
         children = dict(entries(send(44, 1, read(view))))
         require(children[b"node"][0] == ino and children[b"created"][0] == created, "plus counts")
-        send(10, 1, b"created\0")
+        send(10, 1, b"created\0", invalidate_dirs=(1,) if logs else ())
         send(10, 1, b"node\0")
         forget_batch(send, [created, ino])  # retain one reference each
         for old in (created, ino):
             require(unpack_from("I", send(3, old, bytes(16)), 80)[0] == 0, "lost unlinked inode")
             require(send(15, old, read(0)) == b"m" * PAGE, "lost unlinked data")
-        stale = dict(entries(send(44, 1, read(view))))
+        stale = dict(entries(send(44, 1, read(view, offset=2))))
         require(stale[b"node"][0] == stale[b"created"][0] == 0, "stale snapshot acquired references")
         # A live inode at the end of the batch must not hide the victims.
         require(unpack_from("Q", send(1, 1, b"b\0"))[0] == a, "live inode")
@@ -672,7 +675,7 @@ def exchange(a, b):
         raise OSError(ctypes.get_errno(), "RENAME_EXCHANGE")
 
 
-def namespace(point):
+def namespace(point, rewind):
     left, right = point / "left", point / "right"
     require(not left.exists() and not right.exists(), "prime negative directory entries")
     parent = point.stat()
@@ -701,7 +704,8 @@ def namespace(point):
         require(not new.exists(), "prime rename destination")
         mutate(os.rename, a, new)
         require(not a.exists() and second(y, name=new).st_ctime_ns > before.st_ctime_ns, "rename")
-        require(os.listdir(old) == ["a"] and not a.exists(), "deleted name resurrected by old snapshot")
+        expected = ["new"] if rewind else ["a"]
+        require(os.listdir(old) == expected and not a.exists(), "deleted name resurrected by old snapshot")
         require(os.listdir(left) == ["new"], "cached listing after rename")
         parents = left.stat(), right.stat()
         before = b.stat()
@@ -719,7 +723,7 @@ def namespace(point):
         first(b"z" * PAGE, links=0)
         require(new.read_bytes() == y, "orphan write affected new inode")
         second(y, links=0)
-        require(os.listdir(old) == ["a"] and os.listdir(left) == ["new"], "opening snapshot changed")
+        require(os.listdir(old) == expected and os.listdir(left) == ["new"], "wrong view at offset zero")
     require(os.listdir(right) == [], "stale destination listing")
     mutate(right.rmdir)
     require(not right.exists() and "right" not in os.listdir(point), "rmdir")
@@ -900,7 +904,7 @@ def mounted_test(fs, members, root, workers, zero_open, version, logs):
     stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 and not logs else []
     with mounted(fs, members, point, *opts, *stage, *window) as daemon:
         expected = contents(fs, point, zero_open)
-        namespace(point)
+        namespace(point, bool(logs))
         # Force directory and file data, then leave an orphan at the cut.
         victim = point / "orphan"
         victim.write_bytes(b"z" * PAGE)

@@ -540,7 +540,9 @@ For new names, see the [small-file costs and benchmark](shorafs-small-files.md).
 Name caching helps repeated lookups. A first lookup of a distinct name can still miss.
 
 Add `--kernel-cache` before the members to try one-second name and
-attribute caching and retain regular file pages across opens.
+attribute caching and retain regular file pages across opens. With
+`--write-log` on a writable mount, one stream per directory can reuse
+kernel directory pages. Rewinding starts a fresh view.
 
 ```sh
 shorafs mount files "$mnt" --kernel-cache --workers 4 "${members[@]}"
@@ -815,6 +817,8 @@ for native repair before and after drain. Omit `--mounted` to use the
 session helper throughout. With `shorafs_dispatch` built, run
 `python3 tests/integration/shorafs-log-overlay.py "$bin" --mounted`
 to list a changing directory while a member checkpoint waits.
+Run `python3 tests/integration/shorafs-log-readdir.py "$bin" --mounted`
+for cache request counts, concurrent listings and directory cookies.
 Run `python3 tests/integration/shorafs-log-service.py "$bin" --mounted`
 for the 32-worker probe on a fresh mount with one 4 GiB log.
 For libfuse packets without a mount, run

@@ -296,6 +296,7 @@ struct logged_session::state
     struct directory
     {
         std::uint64_t parent;
+        std::uint64_t end_cookie = UINT64_MAX;
 
         // [first, key] replaces a changed range by its one original
         // successor, or EOF. New names inside the gap cost nothing.

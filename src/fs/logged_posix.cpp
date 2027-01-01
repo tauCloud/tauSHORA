@@ -23,7 +23,8 @@ void logged_session::open_directory(std::uint64_t ino, std::uint64_t handle)
 {
     const auto& self = state_->info(ino);
     require(self.directory, errc::invalid, "not a directory");
-    state_->directories.emplace(std::pair{ino, handle}, state::directory{self.parent});
+    // The cached frontend reopens the same handle at the start of a pass.
+    state_->directories.insert_or_assign(std::pair{ino, handle}, state::directory{self.parent});
 }
 
 void logged_session::close_directory(std::uint64_t ino, std::uint64_t handle)
@@ -65,6 +66,10 @@ void logged_session::read_directory(
     state_->live();
     auto& dir = state_->directories.at({ino, handle});
     out.clear();
+    if (offset >= dir.end_cookie)
+    {
+        return;
+    }
     if (!offset)
     {
         out.push_back({ino, true, "."});
@@ -119,6 +124,12 @@ void logged_session::read_directory(
             break;
         }
     }
+    // A short page reached the end of this opening snapshot. Neither
+    // a later mutation nor a short FUSE buffer changes its last cookie.
+    if (out.size() < span)
+    {
+        dir.end_cookie = pos;
+    }
 }
 
 bool logged_session::directory_empty(std::uint64_t ino) const
@@ -148,7 +159,11 @@ void logged_session::reclaim(std::uint64_t ino)
     s.writable();
     const auto& f = s.info(ino);
     require(f.parent == shora_fs::unlinked && ino != root, errc::invalid, "expected orphan");
-    s.submit({op::unlink, f});
+    // The last FORGET can start a fresh group after the named unlink
+    // was synced. Give it the normal metadata and commit deadlines.
+    state::transaction tx{op::unlink, f};
+    tx.time = s.now();
+    s.submit(tx);
 }
 
 void logged_session::exchange(std::uint64_t first, std::uint64_t second)
