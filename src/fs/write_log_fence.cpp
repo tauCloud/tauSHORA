@@ -11,7 +11,7 @@ namespace tau::shora
 namespace
 {
 namespace wl = write_log;
-namespace codec = wl::format_v3;
+namespace codec = wl::format_v5;
 
 void stage(const write_log_fence::progress& done, std::string_view name)
 {
@@ -39,7 +39,7 @@ wl::binding configuration(
     config.volume = volume;
     config.legs = logs[1] || lost_bytes ? 2 : 1;
     encoder e;
-    e.string("shoraFS-inline-log-v3");
+    e.string("shoraFS-inline-log-v5");
     e.string(store.incarnation());
     e.u64(base);
     e.u64(store.membership_epoch());
@@ -101,7 +101,7 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
 {
     encoder e;
     e.u64(base);
-    e.u32(3); // Binding version. A certified range can now span 64 MiB.
+    e.u32(5); // Binding version.
     e.u32(config.alignment);
     e.string(config.volume);
     e.blob(config.geometry);
@@ -117,7 +117,7 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
 // Version 2 put the alignment directly after the base sequence.
 std::uint32_t bound_alignment(decoder& d)
 {
-    require(d.u32() == 3, errc::unsupported, "unsupported write log binding (expected version 3)");
+    require(d.u32() == 5, errc::unsupported, "unsupported write log binding (expected version 5)");
     const auto alignment = d.u32();
     require(
         alignment == wl::sector_bytes || alignment == wl::block_bytes,

@@ -319,7 +319,7 @@ wl::recovery_points logged_session::state::credits()
 {
     const auto& fs = *base;
     disk_usage = fs.stats();
-    const auto zero = wl::format_v3::genesis(config);
+    const auto zero = wl::format_v5::genesis(config);
     const auto points = fs.log_points_.value_or(wl::recovery_points{zero, zero});
     space = {};
     pending_ms = idle_ms = blocked_at = 0;
@@ -1616,7 +1616,7 @@ std::uint64_t logged_session::state::copy_slots(std::uint64_t end) const
 void logged_session::state::fund(items frame) const
 {
     const auto end = records.empty() ? writer->durable().committed.end : records.back().point.end;
-    const auto next = wl::format_v3::frame_end(config, end, frame);
+    const auto next = wl::format_v5::frame_end(config, end, frame);
     const auto images = frame.size() - 1;
     const auto held = copies + (images ? images - 1 : 0);
     require(held < space.free_frames && held <= copy_slots(next), errc::no_space, "no room for logged copies");
@@ -2595,7 +2595,7 @@ void logged_session::state::copy_pages(wl::writer& media, const dirty_set::pack&
             wl::item{wl::item_type::page, image, p.id.ino, p.id.offset, p.user_lsn, value.since}
         };
         const auto point = media.append(op::carry, frame);
-        frame[1].position = wl::format_v3::first_page(config, point.end, frame);
+        frame[1].position = wl::format_v5::first_page(config, point.end, frame);
         apply(point.lsn, op::carry, frame);
         records.back().point = point;
     }
@@ -2891,7 +2891,7 @@ void logged_session::state::replay_step(
                 apply(point.lsn, type, frame);
             };
         }
-        wl::format_v3::scan(config, *logs[leg], prefix, prefix, {prefix.floor, cut}, replay);
+        wl::format_v5::scan(config, *logs[leg], prefix, prefix, {prefix.floor, cut}, replay);
     }
     filter(
         [&](auto id, auto lsn)
@@ -4361,7 +4361,7 @@ void logged_session::state::content(
     {
         // Append may have committed an earlier group. Only now are
         // the new absolute positions and the pending list final.
-        auto pos = wl::format_v3::first_page(config, records.back().point.end, frame);
+        auto pos = wl::format_v5::first_page(config, records.back().point.end, frame);
         for (std::size_t i = 0; i < count; ++i)
         {
             const auto slot = std::prev(this->images.end());
@@ -4373,7 +4373,7 @@ void logged_session::state::content(
             auto& target = update ? *update : replacement.at(frame[i + 1].offset);
             target.data = location{pos, slot};
             pending.splice(pending.begin(), this->images, slot);
-            pos += wl::format_v3::page_stride;
+            pos += wl::format_v5::page_stride;
         }
     }
     if (writer && !tx.direct.empty())

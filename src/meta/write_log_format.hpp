@@ -1,7 +1,7 @@
 #pragma once
 #include <tau/shora/meta/write_log.hpp>
 
-namespace tau::shora::write_log::format_v3
+namespace tau::shora::write_log::format_v5
 {
 using frame_index = std::deque<std::pair<anchor, digest>>;
 
@@ -49,4 +49,4 @@ void scan(
     frame_index* retained = nullptr,
     std::optional<anchor> intermediate = {}
 );
-} // namespace tau::shora::write_log::format_v3
+} // namespace tau::shora::write_log::format_v5

@@ -1,6 +1,7 @@
 // RFC 0047 stage 1. These small rings force the first lap to overlap
 // released bytes while the next group is still in flight.
 #include <tau/shora/meta/write_log.hpp>
+#include "../../src/meta/write_log_checksum.hpp"
 #include "../../src/meta/write_log_hash.hpp"
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
@@ -59,7 +60,7 @@ wl::anchor page(wl::writer& log, std::uint64_t lsn)
 std::string image_hash(const byte_buffer& image)
 {
     std::string result;
-    for (auto byte : wl::format_v3::sha256({image}))
+    for (auto byte : wl::format_v5::sha256({image}))
     {
         result += "0123456789abcdef"[byte >> 4];
         result += "0123456789abcdef"[byte & 15];
@@ -72,15 +73,15 @@ void golden_images(std::uint32_t legs)
     // write_log_vectors.py hashes complete images, including unused bytes,
     // for genesis, a two-frame group with PAD, and a mid-segment release.
     constexpr const char* golden[] = {
-        "364edeb2bac5e775895f658072c7ebe728b46d8f28c7a94498a75f65e7f3247f",
-        "a96d40465e60d1a570948476fd7c453f5d3355a6f7918161a3320828f2e9b676",
-        "b673cf25de92bc285ddd56f4700ce1bcbd8055bb510ffcb21159f528161931c6",
-        "c74d085985c4ca8d18a47b86e59026622bb1f577f40339f2f994eeb83b127b0f",
-        "17bb611c13875069ec4866ce635d630c3d6e287c26d535d24339cac5195b8c91",
-        "8cc9bda209f73f5998704f176ac856dea38c244a879abf9554d3d4c3b9f7da8c",
-        "16826cb8a6c6190a6632d62deec1d2208dc60a651a8083fc698bfd6ac1fe2e08",
-        "d956a084fc7f8c3ed19263140e87f009ede901d9e366ff72c12978eb1294ff6f",
-        "336f537d45909915a5e222dbdd9ffd924a164086f36f745f9e0e10f79ffea84a"
+        "0721fd7c7541b2f6a4138903e60c7e2a8df2cb92ae2407f407aa6fc2f3aa56ab",
+        "8f08ac0b9a154190ff259deec2490b90b25bb96f0977dfdbb09bf760850d9585",
+        "23adcf995e03c74845c8bb99878378ab999996f63efd2fd3d0bc7212192f34b9",
+        "3ea1ac96c636f1d6fc743d223ba87c4f493f17e36d6065e3573a23ed451b8c8e",
+        "0c3dbaa01225ba7974264d2e7dcdc076d5d4495f4d7c060ac3dbc01af8707079",
+        "1f68935fdeee7920cbb8bcbb6a8b2fb1f7246b57c1bae2bd49ed3cc13f94e920",
+        "3fea50efda42b2be1bf49625c987ec3de8124534157c6f20c082cb49986a30a8",
+        "49d9fbe81176c637057f8c5314ba16b02039bf5bfce735a805e28530b86c4492",
+        "17f96278d1ad19869371405a99ef516be49d200bf72b34433f8c5bc9826bcd57"
     };
     auto config = binding_for(legs);
     auto rig = blank(legs);
@@ -273,6 +274,19 @@ void damage_fields()
     }
     auto& image = rig.media[0]->bytes;
     const auto good = image;
+    auto previous_head = std::span(image).first(block);
+    store_u32(previous_head.subspan(8), 3);
+    reseal(previous_head);
+    try
+    {
+        wl::writer log(config, media);
+        check(false, "version 3 accepted");
+    }
+    catch (const error& e)
+    {
+        check(e.code == errc::unsupported, "old log beside valid head");
+    }
+    image = good;
     auto refused = [&]
     {
         std::size_t seen = 0;
@@ -332,7 +346,7 @@ void damage_fields()
         reseal(frame.first(128));
         std::array<std::uint8_t, 4> metadata_sum{};
         store_u32(metadata_sum, crc32c(frame.subspan(136, 3)));
-        auto chain = wl::format_v3::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
+        auto chain = wl::format_v5::checksum({frame.first(136), metadata_sum, frame.subspan(139, 44)});
         std::ranges::copy(chain, frame.last(32).begin());
         for (unsigned copy = 0; copy < 2; ++copy)
         {
@@ -732,7 +746,7 @@ void compact_frames()
 
     // A checksum-valid old version is evidence even beside a good sibling.
     auto bank = std::span(bytes).first(block);
-    store_u32(bank.subspan(8), 2);
+    store_u32(bank.subspan(8), 4);
     byte_buffer record(bank.begin(), bank.begin() + 3 * sector);
     record.insert(record.end(), bank.begin() + 6 * sector, bank.begin() + 7 * sector);
     reseal(record);
@@ -740,7 +754,7 @@ void compact_frames()
     try
     {
         inspect();
-        check(false, "version 2 accepted");
+        check(false, "version 4 accepted");
     }
     catch (const error& e)
     {
@@ -1524,6 +1538,21 @@ void cut_tests(std::uint32_t legs)
 
 void write_log_media_tests()
 {
+    namespace poly = wl::format_v5::polynomial;
+    byte_buffer sample(block);
+    for (std::size_t n = 0; n < sample.size(); ++n)
+    {
+        sample[n] = static_cast<std::uint8_t>(n * 83 + 11);
+    }
+    for (unsigned n = 0; n < 257; ++n)
+    {
+        auto data = std::span(sample).first(n);
+        auto sum = poly::sum<&poly::state::portable>({data});
+        for (unsigned cut = 0; cut <= n; ++cut)
+        {
+            check(wl::format_v5::checksum({data.first(cut), {}, data.subspan(cut)}) == sum, "split log checksum");
+        }
+    }
     golden_images(1);
     golden_images(2);
     parallel_io(false);

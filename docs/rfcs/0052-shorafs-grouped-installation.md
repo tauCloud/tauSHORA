@@ -128,7 +128,7 @@ pack. Finish queued dependencies, certificate fanout and floor updates
 once started. Explicit drain at unmount forces grouped worker turns
 until the suffix is empty. It never interrupts. No device deadline.
 
-Use version 3 in heads, frames and the geometry tag. Insert u32 3
+Use RFC 0047 version 5 in heads, frames and the geometry tag. Insert u32 5
 after the binding sequence and before alignment. Bound filesystem
 context 6 replaces 5. The detached format stays at 3. Reject previous
 bindings and logs. Drain and detach with the previous writer first.

@@ -10,8 +10,7 @@ replacement remain proposals. No hardware qualification.
 version 2 log, fence and context numbers and extends the mounted
 edit limits for full-page overwrites. [Paired heads](#why-both-heads-are-written)
 supersede its head layout and publication order for 512-byte logs.
-Drain and detach older compact logs with the old writer and bind fresh
-media. The 4 KiB log format is unchanged.
+Version 5 changes the header and chain checksums for both alignments.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -75,7 +74,7 @@ hosts remain caller obligations.
 
 ### Version 2 choices and differences from the proposal
 
-Version 2 rejects version 1 logs and bindings. Drain and detach with
+Version 5 rejects all earlier logs and bindings. Drain and detach with
 the old writer before changing versions. Bind fresh log files.
 
 * A later append sharing a physical block with an acknowledged frame
@@ -110,7 +109,7 @@ the old writer before changing versions. Bind fresh log files.
   The offline fence is separate. The filesystem interpreter and credit
   accounting are outside the media library. The optional
   sweep target is absent.
-* The floor stores one additional SHA-256 digest of its containing
+* The floor stores one additional digest of its containing
   segment header when the end of F is inside a segment. It is zero at
   a boundary. This permits verification after the first frame in the
   segment has been released. The slot containing a partial segment stays
@@ -158,13 +157,13 @@ at the last valid frame silently loses a success in the second case.
 A complete first frame of a torn multi-frame group can also pass its
 checks. Keep a separate publication after the body on **all** legs.
 
-**512-byte alignment (version 4).** Keep two 4096-byte banks at offsets
+**512-byte alignment (version 5).** Keep two 4096-byte banks at offsets
 0 and 4096. Each holds two independent 2048-byte records. Concatenate
 sectors 0–2 and 6 for the first, 3–5 and 7 for the second. Each record
-has the immutable fields below with version 4 and zero fill to 1536
+has the immutable fields below with version 5 and zero fill to 1536
 bytes, followed by the same 512-byte mutable suffix. Use copy number
 `2 * bank + index` and a CRC over the record. Include the new version
-in genesis and common digests. Frame encoding stays at version 3.
+in genesis and common digests.
 
 Format both banks at generation 1. For an append of generation g write
 sectors 6 and 7 of bank `g % 2` together with one 1024-byte FUA per leg.
@@ -197,12 +196,12 @@ media and honest persistence. Losing both newest records on every
 available leg can look like a cut before publication. Adjacent sectors
 can share a larger physical failure unit. Use 4096-byte alignment there.
 
-**4096-byte alignment (version 3).** Write A everywhere with FUA, wait,
+**4096-byte alignment (version 5).** Write A everywhere with FUA, wait,
 then B everywhere with FUA and wait. During A every B is still old.
 During B every A is new. Two complete legs a generation apart violate
 this order. Repair missing or lagging A copies before B.
 
-### Version 2 bytes
+### Version 5 bytes
 
 Positions start at zero after the two head blocks and increase across
 laps. All integers are little-endian. Reserved bytes are zero. An anchor
@@ -212,12 +211,12 @@ cover just their data bytes.
 
 | Region | Contents in order |
 |---|---|
-| Immutable head prefix | `TSWBLOG1`, u32 version 2, u32 alignment, array, filesystem, log-set and epoch UUIDs, 32 geometry digest bytes, u64 segment count, u32 segment bytes, u32 leg count, u32 volume length and 1–256 volume bytes, zeros through byte 3583 |
+| Immutable head prefix | `TSWBLOG1`, u32 version 5, u32 alignment, array, filesystem, log-set and epoch UUIDs, 32 geometry digest bytes, u64 segment count, u32 segment bytes, u32 leg count, u32 volume length and 1–256 volume bytes, zeros through byte 3583 |
 | Head bytes 3584–4067 | u64 generation, 32 previous digest bytes, D and F anchors, 32 floor header digest bytes, zeros through byte 4067 |
 | Head bytes 4068–4095 | u32 copy (A = 0), u32 ordinal, device UUID, CRC |
 | Segment header, 4096 bytes | `TSWBSEG1`, epoch, u64 absolute segment, u64 slot, u64 first LSN, predecessor digest, zeros and CRC |
 | PAD to segment end | `TSWBPAD1`, u32 total bytes, zeros and CRC |
-| Frame header, 128 bytes | `TSWBTXN1`, u32 version 2, u32 operation, u32 zero flags, epoch, u64 segment, u64 absolute start, u64 LSN, predecessor digest, u32 body bytes, u32 padded frame bytes, u32 item count, zeros and CRC |
+| Frame header, 128 bytes | `TSWBTXN1`, u32 version 5, u32 operation, u32 zero flags, epoch, u64 segment, u64 absolute start, u64 LSN, predecessor digest, u32 body bytes, u32 padded frame bytes, u32 item count, zeros and CRC |
 | Body and alignment | Items with u32 type and u32 value length, then zero fill up to the trailer |
 | Trailer, 52 bytes | u32 padded frame bytes, u64 LSN, `TSWBEND1`, chain digest |
 
@@ -230,16 +229,31 @@ through the floor header digest. Omit both zero-filled gaps.
 The chain hashes the 128-byte frame header (including the predecessor
 and header CRC) followed in order by each item's type and length, its four u64
 fields for a page, and a u32 CRC32C of that item's data. The metadata
-CRC is computed for the digest only. Use SHA-256 for these hashes.
+CRC is computed for the digest only.
 Regenerate PAD and new segment headers from the expected position and
 predecessor. Check alignment zeros and trailer fields separately.
+
+Use two polynomial remainders for genesis, common, segment and chain
+digests. Concatenate the inputs, append 0x80 and zero-fill to a multiple
+of 16 bytes. Read each block as a little-endian polynomial over GF(2)
+(bit i is the coefficient of x^i). Start each remainder at 1. For each
+block B replace R by (R x^128 + B) modulo x^128 + P. Store the two
+128-bit remainders little-endian, P = 0x87 then 0x425.
+
+The binding fixes genesis. Check epoch, absolute segment and position,
+predecessor, LSN and the final committed anchor even after a lap.
+Both divisors have constant term one, so multiplication by x is
+invertible. Any single changed block in a fixed-length input changes
+each remainder. With a uniformly random 128-bit error block independent
+of the other damage, at most one value cancels it, a 2^-128 chance.
+This bound uses one lane alone. It does not cover correlated errors,
+intentional substitutions or CRC collisions in item data.
 
 Payload protection is **CRC32C strength**. A changed payload with the
 same CRC32C and length can pass the chain check. For uniform random
 checksum errors the chance of a match is about 1 in 2^32 per damaged
 item. A whole-body CRC32C would also miss a same-length substitution
-with the same CRC. SHA-256 binds the order, identities and checksum
-values. There is no protection against deliberate changes.
+with the same CRC. There is no protection against deliberate changes.
 
 `shora_tests "write log"` exercises the codec, file restart, bounded
 admission, reuse, corruption and simulated cuts during format, commit,
@@ -357,13 +371,13 @@ shards and 11 for a self-contained root (feature 3 plus the fence bit).
 Older readers reject either word in either certificate bank before
 selection. The earlier feature 5 is unsupported. Append one
 length-prefixed blob under the certificate CRC. Its fields are the u64
-pre-bind store sequence S, u32 log alignment, volume string, geometry
+pre-bind store sequence S, u32 binding version 5, u32 log alignment, volume string, geometry
 digest blob, genesis chain digest blob and one or two ordered device
 identity strings. The descriptor already carries the array UUID, native
 roster and membership epoch. Only the private fence and replay paths
 accept 9 and 11.
 
-The geometry digest covers the string `shoraFS-inline-log-v2`,
+The geometry digest covers the string `shoraFS-inline-log-v5`,
 incarnation string, S, u64 membership epoch, u8 layout, u32 native count
 and member strings, u32 block bytes, u64 stripe bytes, u64 volume zone
 count, u64 zone length and capacity in sectors, u64 filesystem index
@@ -994,7 +1008,7 @@ before any counter wraps. Each leg has two 4 KiB head banks
 | Transaction header | Magic, version, type, flags, E, s, absolute position, LSN, predecessor digest, payload and padded lengths, item count, header CRC32C |
 | Body and trailer | Typed, length-delimited items, each page's CRC32C, repeated LSN and total length, end magic and chain digest |
 
-Use the checksums and digest inputs in [Version 2 bytes](#version-2-bytes).
+Use the checksums and digest inputs in [Version 5 bytes](#version-5-bytes).
 Generation one has a zero predecessor. Keep the mutable device roster
 on HDD so replacing a leg leaves the common chain intact.
 

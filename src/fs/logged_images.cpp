@@ -91,7 +91,7 @@ void logged_session::state::fetch(std::span<const dirty* const> batch) const
         }
         try
         {
-            const auto bytes = wl::format_v3::read_exact(*log, wl::format_v3::physical(config, first), length);
+            const auto bytes = wl::format_v5::read_exact(*log, wl::format_v5::physical(config, first), length);
             for (const auto* value : batch)
             {
                 const auto& ref = std::get<location>(value->data);
@@ -215,7 +215,7 @@ void logged_session::image_read::fetch()
         }
         try
         {
-            const auto bytes = wl::format_v3::read_exact(*log, wl::format_v3::physical(s.config, first), length);
+            const auto bytes = wl::format_v5::read_exact(*log, wl::format_v5::physical(s.config, first), length);
             const auto source = std::span(bytes).subspan(position_ - first, page);
             if (crc32c(source) == crc_)
             {

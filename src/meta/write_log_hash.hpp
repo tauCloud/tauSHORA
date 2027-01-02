@@ -5,10 +5,9 @@
 #include <bit>
 #include <initializer_list>
 
-namespace tau::shora::write_log::format_v3
+namespace tau::shora::write_log::format_v5
 {
-// FIPS 180-4 SHA-256 for the media checksum. Feed the frame and item
-// headers in order without concatenating the two buffers.
+// FIPS 180-4 SHA-256 for geometry and device identities.
 inline digest sha256(std::initializer_list<std::span<const std::uint8_t>> parts)
 {
     static constexpr std::uint32_t k[] = {
@@ -101,4 +100,4 @@ inline digest sha256(std::initializer_list<std::span<const std::uint8_t>> parts)
     }
     return result;
 }
-} // namespace tau::shora::write_log::format_v3
+} // namespace tau::shora::write_log::format_v5

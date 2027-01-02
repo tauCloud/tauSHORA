@@ -1,7 +1,7 @@
 #include "write_log_format.hpp"
 
 #include <tau/shora/base/byte_io.hpp>
-#include "write_log_hash.hpp"
+#include "write_log_checksum.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -33,7 +33,7 @@ prepared_page::prepared_page(std::span<const std::uint8_t> source, std::uint64_t
 }
 } // namespace tau::shora::write_log
 
-namespace tau::shora::write_log::format_v3
+namespace tau::shora::write_log::format_v5
 {
 namespace
 {
@@ -43,7 +43,7 @@ constexpr std::uint64_t segment_magic = 0x3147455342575354; // TSWBSEG1
 constexpr std::uint64_t pad_magic = 0x3144415042575354;     // TSWBPAD1
 constexpr std::uint64_t frame_magic = 0x314e585442575354;   // TSWBTXN1
 constexpr std::uint64_t end_magic = 0x31444e4542575354;     // TSWBEND1
-constexpr std::uint32_t version = 3, paired_version = 4;
+constexpr std::uint32_t version = 5;
 constexpr std::size_t half = block_bytes / 2;
 constexpr std::size_t prefix_bytes = half - sector_bytes;
 constexpr std::size_t header_bytes = 128, trailer_bytes = 52;
@@ -86,7 +86,7 @@ encoder immutable(const binding& config)
     encoder e;
     e.bytes.reserve(block_bytes);
     e.u64(head_magic);
-    e.u32(config.alignment == sector_bytes ? paired_version : version);
+    e.u32(version);
     e.u32(config.alignment);
     put(e, config.array);
     put(e, config.filesystem);
@@ -328,7 +328,7 @@ std::vector<item> read_items(bytes body, const frame_fields& fields, const ancho
         items.push_back(value);
     }
     d.end();
-    require(point.chain == sha256({header, headers.bytes}), errc::corrupt, "log chain mismatch");
+    require(point.chain == checksum({header, headers.bytes}), errc::corrupt, "log chain mismatch");
     return items;
 }
 
@@ -352,7 +352,7 @@ frame_fields parse_header(const binding& config, const anchor& previous, std::ui
 }
 
 // Frame boundaries, predecessor links, padding and anchors are checked
-// in order. For a long scan, overlap the item CRCs and SHA-256 of one
+// in order. For a long scan, overlap the item CRCs and chain check of one
 // segment with reads and replay on the caller. A worker owns its bytes
 // and never accesses a device, visitor or writer. A separate read
 // may overlap the visitor only on devices supporting concurrent reads.
@@ -497,7 +497,7 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
             errc::corrupt,
             "log segment header"
         );
-        header_hash = sha256({block});
+        header_hash = checksum({block});
         input.consume(block_bytes);
         position += block_bytes;
     }
@@ -528,12 +528,12 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
 
 anchor genesis(const binding& config)
 {
-    return {0, 0, sha256({immutable(config).bytes})};
+    return {0, 0, checksum({immutable(config).bytes})};
 }
 
 digest common_digest(const binding& config, const head& value)
 {
-    return sha256({common(config, value, 0).bytes});
+    return checksum({common(config, value, 0).bytes});
 }
 
 namespace
@@ -568,11 +568,10 @@ std::optional<std::uint32_t> alignment(bytes data)
     }
     decoder d{data};
     require(d.u64() == head_magic, errc::corrupt, "wrong log head magic");
-    const auto expected = data.size() == half ? paired_version : version;
-    require(d.u32() == expected, errc::unsupported, "unsupported write log version");
+    require(d.u32() == version, errc::unsupported, "unsupported write log version");
     const auto unit = d.u32();
     require(
-        unit == (expected == paired_version ? sector_bytes : block_bytes),
+        unit == (data.size() == half ? sector_bytes : block_bytes),
         errc::unsupported,
         "unsupported log alignment for version"
     );
@@ -753,7 +752,7 @@ anchor encode(
         frame.u64(end_magic);
         // The frame header includes its predecessor and absolute position.
         // Recovery regenerates any intervening PAD and segment header.
-        const auto chain = sha256({prefix, headers.bytes});
+        const auto chain = checksum({prefix, headers.bytes});
         put(frame, chain);
 
         auto header_hash = retained.empty() ? durable.floor_header : retained.back().second;
@@ -763,7 +762,7 @@ anchor encode(
         }
         else if (starts_segment)
         {
-            header_hash = sha256({header});
+            header_hash = checksum({header});
         }
         retained.emplace_back(anchor{lsn, end, chain}, header_hash);
     }
@@ -809,7 +808,7 @@ void scan(
     if (auto offset = point.end % config.segment_bytes)
     {
         auto header = read_exact(device, physical(config, point.end - offset), block_bytes);
-        require(intact(header) && sha256({header}) == header_hash, errc::corrupt, "wrong log floor segment");
+        require(intact(header) && checksum({header}) == header_hash, errc::corrupt, "wrong log floor segment");
     }
 
     const auto end = selected.committed.end;
@@ -848,4 +847,4 @@ void scan(
         point = read_frame(input, point, header_hash);
     }
 }
-} // namespace tau::shora::write_log::format_v3
+} // namespace tau::shora::write_log::format_v5

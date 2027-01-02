@@ -80,8 +80,8 @@ attribute records at unchanged size.
 Other inline turns take up to 1,024 records, or up to 2,560
 with at least 16 MiB dirty and no inline append burst. Each turn
 replays at most 128 MiB of direct overwrites including hidden versions.
-New bindings use version 4 heads for 512-byte logs and version 3
-for 4096-byte logs. Drain and detach older formats with their writer.
+New bindings use version 5 heads and frames for both alignments.
+Drain and detach older formats with their writer.
 A bound filesystem uses context 6 when anchored and context 7 while it has
 [slot deltas](rfcs/0053-shorafs-slot-deltas.md).
 After an overwrite batch starts a suffix, every edit appends to it.
