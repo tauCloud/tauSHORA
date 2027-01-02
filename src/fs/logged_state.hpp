@@ -115,7 +115,7 @@ struct logged_session::state
 
     using slots = std::list<image>;
     mutable slots images;
-    slots pending;
+    slots pending, committing;
     std::size_t image_limit = 0;
 
     struct location
@@ -257,7 +257,7 @@ struct logged_session::state
 
     template <class F>
     void outside(F work);
-    bool submitting = false, folding = false, flushing = false;
+    bool submitting = false, folding = false, flushing = false, publishing = false;
     std::uint64_t inline_until = 0, bypass_pages = 0;
     bool hold_appends = false;
     bool inline_append(std::size_t bytes) const;
@@ -529,6 +529,6 @@ struct logged_session::state
     );
     void prepare_native();
     void finish_native();
-    void sync(std::unique_lock<std::mutex>* guard = nullptr);
+    void sync(std::unique_lock<std::mutex>* guard = nullptr, bool foreground_sync = false);
 };
 } // namespace tau::shora

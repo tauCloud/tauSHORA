@@ -43,9 +43,9 @@ constexpr std::uint64_t segment_magic = 0x3147455342575354; // TSWBSEG1
 constexpr std::uint64_t pad_magic = 0x3144415042575354;     // TSWBPAD1
 constexpr std::uint64_t frame_magic = 0x314e585442575354;   // TSWBTXN1
 constexpr std::uint64_t end_magic = 0x31444e4542575354;     // TSWBEND1
-constexpr std::uint32_t version = 3;
-constexpr std::size_t mutable_offset = block_bytes - sector_bytes;
-constexpr std::size_t common_bytes = block_bytes - 28; // copy, ordinal, device UUID and CRC follow
+constexpr std::uint32_t version = 3, paired_version = 4;
+constexpr std::size_t half = block_bytes / 2;
+constexpr std::size_t prefix_bytes = half - sector_bytes;
 constexpr std::size_t header_bytes = 128, trailer_bytes = 52;
 
 void put(encoder& e, bytes value)
@@ -86,7 +86,7 @@ encoder immutable(const binding& config)
     encoder e;
     e.bytes.reserve(block_bytes);
     e.u64(head_magic);
-    e.u32(version);
+    e.u32(config.alignment == sector_bytes ? paired_version : version);
     e.u32(config.alignment);
     put(e, config.array);
     put(e, config.filesystem);
@@ -112,12 +112,12 @@ anchor read_anchor(decoder& d)
     return {d.u64(), d.u64(), read_digest(d)};
 }
 
-encoder common(const binding& config, const head& value, bool on_media)
+encoder common(const binding& config, const head& value, std::size_t size)
 {
     auto e = immutable(config);
-    if (on_media)
+    if (size)
     {
-        e.bytes.resize(mutable_offset);
+        e.bytes.resize(size - sector_bytes);
     }
     e.u64(value.generation);
     put(e, value.previous);
@@ -533,45 +533,101 @@ anchor genesis(const binding& config)
 
 digest common_digest(const binding& config, const head& value)
 {
-    return sha256({common(config, value, false).bytes});
+    return sha256({common(config, value, 0).bytes});
 }
 
-byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy)
+namespace
 {
-    auto e = common(config, value, true);
-    e.bytes.resize(common_bytes);
-    e.u32(copy);
+byte_buffer record(const binding& config, const head& value, std::uint32_t leg, std::uint32_t id)
+{
+    const auto size = config.alignment == sector_bytes ? half : block_bytes;
+    auto e = common(config, value, size);
+    e.bytes.resize(size - 28);
+    e.u32(id);
     e.u32(leg);
     put(e, config.roster[leg].id);
-    return seal(std::move(e), block_bytes);
+    return seal(std::move(e), size);
+}
+
+// Compact banks contain two independent records. Put their mutable
+// sectors side by side so one range FUA updates both CRCs and anchors.
+byte_buffer unpack(bytes bank, unsigned copy)
+{
+    auto prefix = bank.subspan(copy * prefix_bytes, prefix_bytes);
+    auto tail = bank.subspan(2 * prefix_bytes + std::size_t{copy} * sector_bytes, sector_bytes);
+    byte_buffer result(prefix.begin(), prefix.end());
+    result.insert(result.end(), tail.begin(), tail.end());
+    return result;
+}
+
+std::optional<std::uint32_t> alignment(bytes data)
+{
+    if (!intact(data))
+    {
+        return {};
+    }
+    decoder d{data};
+    require(d.u64() == head_magic, errc::corrupt, "wrong log head magic");
+    const auto expected = data.size() == half ? paired_version : version;
+    require(d.u32() == expected, errc::unsupported, "unsupported write log version");
+    const auto unit = d.u32();
+    require(
+        unit == (expected == paired_version ? sector_bytes : block_bytes),
+        errc::unsupported,
+        "unsupported log alignment for version"
+    );
+    return unit;
+}
+} // namespace
+
+byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t bank)
+{
+    if (config.alignment == block_bytes)
+    {
+        return record(config, value, leg, bank);
+    }
+    byte_buffer result(block_bytes);
+    for (unsigned copy : {0, 1})
+    {
+        const auto data = record(config, value, leg, 2 * bank + copy);
+        std::copy_n(data.begin(), prefix_bytes, result.begin() + copy * prefix_bytes);
+        std::copy_n(
+            data.begin() + prefix_bytes,
+            sector_bytes,
+            result.begin() + 2 * prefix_bytes + std::size_t{copy} * sector_bytes
+        );
+    }
+    return result;
 }
 
 std::optional<std::uint32_t> head_alignment(const byte_buffer& block)
 {
     require(block.size() == block_bytes, errc::io, "short log head read");
-    if (!intact(block))
+    if (auto unit = alignment(unpack(block, 0)))
     {
-        return {};
+        return unit;
     }
-    // A checksum-valid block is evidence, even if it names another
-    // binding or a version this reader does not understand.
-    decoder d{block};
-    require(d.u64() == head_magic, errc::corrupt, "wrong log head magic");
-    require(d.u32() == version, errc::unsupported, "unsupported write log version (expected 3)");
-    const auto unit = d.u32();
-    require(unit == sector_bytes || unit == block_bytes, errc::corrupt, "invalid log block size");
-    return unit;
+    return alignment(block);
 }
 
-std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy)
+std::optional<head> decode_head(
+    const binding& config,
+    const byte_buffer& block,
+    std::uint32_t leg,
+    std::uint32_t bank,
+    unsigned copy
+)
 {
-    if (!head_alignment(block))
+    const bool paired = config.alignment == sector_bytes;
+    const auto data = paired ? unpack(block, copy) : block;
+    if (!alignment(data))
     {
         return {};
     }
-    decoder d{block, mutable_offset};
+    decoder d{data, data.size() - sector_bytes};
     head result{d.u64(), read_digest(d), read_anchor(d), read_anchor(d), read_digest(d)};
-    require(block == encode_head(config, result, leg, copy), errc::corrupt, "wrong log binding or head format");
+    const auto id = paired ? 2 * bank + copy : bank;
+    require(data == record(config, result, leg, id), errc::corrupt, "wrong log binding or head format");
     const auto& f = result.floor;
     const auto& last = result.committed;
     check_anchor(config, f);
@@ -744,7 +800,8 @@ void scan(
     const head& selected,
     const recovery_points& points,
     const visitor& visit,
-    frame_index* retained
+    frame_index* retained,
+    std::optional<anchor> intermediate
 )
 {
     auto point = start.floor;
@@ -768,6 +825,10 @@ void scan(
             {
                 require(point == expected, errc::corrupt, "log anchor mismatch");
             }
+        }
+        if (intermediate && point.lsn == intermediate->lsn)
+        {
+            require(point == *intermediate, errc::corrupt, "intermediate log anchor mismatch");
         }
         if (point == selected.floor)
         {

@@ -1,5 +1,5 @@
 // stdin and stdout are the dispatch reply and request pipes after INIT
-// and lookup. All senders share the same inode, handle and depth budget.
+// and lookup. One depth budget across one inode or consecutive no-open inodes.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -52,7 +52,7 @@ struct barrier_request
 
 struct test
 {
-    const unsigned ino, depth, senders, count, sync, pages;
+    const unsigned ino, depth, senders, count, sync, pages, files;
     const bool mixed;
     std::atomic<unsigned> issued{0};
     std::mutex input, output;
@@ -61,13 +61,23 @@ struct test
     std::vector<long> latency;
     std::barrier<> ready;
 
-    test(unsigned file, unsigned d, unsigned threads, unsigned n, unsigned durable, bool reads, unsigned span)
+    test(
+        unsigned file,
+        unsigned d,
+        unsigned threads,
+        unsigned n,
+        unsigned durable,
+        bool reads,
+        unsigned span,
+        unsigned inodes
+    )
         : ino(file)
         , depth(d)
         , senders(threads)
         , count(n)
         , sync(durable)
         , pages(span)
+        , files(inodes)
         , mixed(reads)
         , received(n)
         , start(n)
@@ -85,6 +95,11 @@ struct test
             lock.lock();
         }
         check(::write(STDOUT_FILENO, &request, sizeof(request)) == sizeof(request));
+    }
+
+    bool needs_sync(unsigned id) const
+    {
+        return sync == 1 || (sync == 2 && id % 2 == 0);
     }
 
     void run()
@@ -110,12 +125,12 @@ struct test
         cold.header.opcode = FUSE_READ;
         cold.read.size = page;
         cold.read.flags = O_RDONLY | O_DIRECT;
-        const auto submit = [&]
+        const auto submit = [&](unsigned i)
         {
-            const auto i = issued.fetch_add(1, std::memory_order_relaxed);
             if (i < count)
             {
-                const auto position = (i * 997U) % pages;
+                header.nodeid = ino + i % files;
+                const auto position = (i / files * 997U) % pages;
                 header.unique = first + i;
                 packet.write.offset = (position + 64ULL) * page;
                 packet.data.fill(1 + position % 251);
@@ -126,7 +141,7 @@ struct test
         ready.arrive_and_wait();
         for (unsigned i = 0; i < depth / senders; ++i)
         {
-            submit();
+            submit(issued.fetch_add(1, std::memory_order_relaxed));
         }
         // Any sender can take the next reply. Refill its slot only
         // after the matching data barrier, even on out-of-order returns.
@@ -154,13 +169,13 @@ struct test
                 }
                 else if (id < 2ULL * count)
                 {
-                    check(sync && reply.len == sizeof(reply) && received[id - count] == 1);
+                    check(needs_sync(id - count) && reply.len == sizeof(reply) && received[id - count] == 1);
                     received[id - count] = 2;
                 }
                 else
                 {
                     const auto pos = id - 2ULL * count;
-                    check(mixed && pos % 128 == 0 && received[pos] == 1 + sync);
+                    check(mixed && pos % 128 == 0 && received[pos] == 1 + needs_sync(pos));
                     std::array<unsigned char, page> data{};
                     check(reply.len == sizeof(reply) + page);
                     for (unsigned offset = 0; offset < page;)
@@ -174,8 +189,9 @@ struct test
                 }
             }
             const auto id = reply.unique - first;
-            if (sync && id < count)
+            if (id < count && needs_sync(id))
             {
+                barrier.header.nodeid = ino + id % files;
                 barrier.header.unique = reply.unique + count;
                 send(barrier);
                 continue;
@@ -193,7 +209,9 @@ struct test
             latency[pos] =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(clock_type::now() - start[pos].load()).count();
             ++done;
-            submit();
+            // Preserve the inode and sync policy of each outstanding
+            // slot even when another thread took its completion.
+            submit(files > 1 || sync == 2 ? pos + depth : issued.fetch_add(1, std::memory_order_relaxed));
         }
     }
 
@@ -211,7 +229,7 @@ struct test
         const auto seconds = std::chrono::duration<double>(clock_type::now() - begin).count();
         for (unsigned i = 0; i < count; ++i)
         {
-            check(received[i] == 1 + sync + (mixed && i % 128 == 0));
+            check(received[i] == 1 + needs_sync(i) + (mixed && i % 128 == 0));
         }
         std::ranges::sort(latency);
         std::fprintf(
@@ -227,12 +245,22 @@ struct test
 
 int main(int argc, char** argv)
 {
-    check(argc == 7 || argc == 8);
+    check(argc >= 7 && argc <= 9);
     auto number = [&](unsigned i) { return static_cast<unsigned>(std::strtoul(argv[i], nullptr, 10)); };
-    test trial(number(1), number(2), number(3), number(4), number(5), number(6) != 0, argc == 8 ? number(7) : 2048);
+    test trial(
+        number(1),
+        number(2),
+        number(3),
+        number(4),
+        number(5),
+        number(6) != 0,
+        argc >= 8 ? number(7) : 2048,
+        argc == 9 ? number(8) : 1
+    );
     check(
-        trial.pages && trial.sync <= 1 && trial.senders && trial.depth <= 32 && trial.depth >= trial.senders
-        && trial.depth % trial.senders == 0 && trial.count >= trial.depth && trial.count % trial.senders == 0
+        trial.files && trial.pages && trial.sync <= 2 && trial.senders && trial.depth <= 32
+        && trial.depth >= trial.senders && trial.depth % trial.senders == 0 && trial.count >= trial.depth
+        && trial.count % trial.senders == 0
     );
     trial.measure();
 }

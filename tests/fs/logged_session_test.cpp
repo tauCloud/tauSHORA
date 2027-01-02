@@ -1502,7 +1502,7 @@ void mixed_writes()
     }
     const auto head = wl::inspect(disk.binding, disk.devices()).selected;
     check(head.committed.lsn == 800 && head.floor == head.committed, "unexpected extra log frames");
-    check(heads == 2 * (800 + appends), "wrong number of commit or floor phases");
+    check(heads == 800 + 2 * appends, "wrong number of commit or floor phases");
     check(appends == 20 && pages == 240 && data == 40, "wrong mixed placement");
     std::cout << "800 mixed writes, " << pages << " pages, " << appends << " appends, " << data
               << " member data writes, " << writes << " HDD writes\n";
@@ -5474,6 +5474,11 @@ void logged_drain_tests()
     ordinary(disk, m);
 }
 
+static bool publication(const std::string& event)
+{
+    return event == "log-0:fua:3072" || event == "log-0:fua:7168";
+}
+
 void logged_drain_cuts(bool mirror, bool detach)
 {
     if (per_request_durability)
@@ -5530,13 +5535,13 @@ void logged_drain_cuts(bool mirror, bool detach)
     check(events > 0, "no logged events");
     if (!detach)
     {
-        // The first log A is the pending user group. Interrupt the
-        // first floor update before A and after A, then cut recovery
+        // The first pair commits the pending user group. Interrupt the
+        // first floor update around its first pair, then cut recovery
         // itself before proceeding with the next write and drain.
         const auto& trace = control.rig.metadata.scheduler->trace;
-        const auto commit = std::ranges::find(trace, "log-0:fua:3584");
+        const auto commit = std::ranges::find_if(trace, publication);
         check(commit != trace.end(), "missing initial sync");
-        const auto floor = std::find(commit + 1, trace.end(), "log-0:fua:3584");
+        const auto floor = std::find_if(commit + 1, trace.end(), publication);
         check(floor != trace.end(), "missing floor phase");
         for (auto fault : {fault_kind::crash_before, fault_kind::crash_after})
         {
@@ -5631,16 +5636,17 @@ void logged_session_cuts(bool mirror)
     images control(base, policy::drop_all);
     exercise(control, complete);
     const auto& trace = control.rig.metadata.scheduler->trace;
-    const auto first = std::ranges::find(trace, "log-0:fua:3584");
+    const auto first = std::ranges::find_if(trace, publication);
     check(first != trace.end(), "missing log commit");
-    const auto head = std::find(first + 1, trace.end(), "log-0:fua:3584");
+    const auto head = std::find_if(first + 1, trace.end(), publication);
     check(head != trace.end(), "missing second commit");
     const auto events = trace.size();
     auto start = wrapped;
     images split(base, policy::drop_all);
     const auto site = static_cast<std::size_t>(head - trace.begin());
     recover(control, complete);
-    split.rig.metadata.scheduler->plan = fault_plan{site, fault_kind::crash_after};
+    // Only the first record of the new pair survives.
+    split.rig.metadata.scheduler->plan = fault_plan{site, fault_kind::torn, wl::sector_bytes};
     try
     {
         exercise(split, start);

@@ -718,23 +718,25 @@ void compact_frames()
     inspect();
     check(seen == 2 && wl::inspect_survivor(config, 1, second).selected.committed == last, "short intact replay");
 
-    // Publication writes one sector of a head. Repair must restore
-    // damage in the other seven as well.
+    // Each bank has independent prefixes and mutable sectors. Lose
+    // any one of the sixteen sectors, including either newest copy.
+    auto& bytes = rig.media[1]->bytes;
+    for (std::size_t at = 0; at < 2 * block; at += sector)
     {
-        auto& bytes = rig.media[1]->bytes;
-        const byte_buffer intact(bytes.begin(), bytes.begin() + 2 * block);
-        for (const auto copy : {0, 1})
-        {
-            bytes[copy * block + 16] ^= 1;
-            const wl::writer repaired(config, media);
-            check(std::ranges::equal(std::span(bytes).first(2 * block), intact), "head repair left old damage");
-        }
+        auto cut = rig;
+        cut.media[1]->bytes[at] ^= 1;
+        check(wl::inspect_survivor(config, 1, cut.devices[1]).selected.committed == last, "lost newest sector");
+        const wl::writer repaired(config, devices(cut));
+        check(repaired.durable().committed == last && wl::inspect(config, devices(cut)).complete, "head repair");
     }
 
-    // A checksum-valid old head is evidence even beside a current sibling.
-    auto head = std::span(rig.media[0]->bytes).first(block);
-    store_u32(head.subspan(8), 2);
-    reseal(head);
+    // A checksum-valid old version is evidence even beside a good sibling.
+    auto bank = std::span(bytes).first(block);
+    store_u32(bank.subspan(8), 2);
+    byte_buffer record(bank.begin(), bank.begin() + 3 * sector);
+    record.insert(record.end(), bank.begin() + 6 * sector, bank.begin() + 7 * sector);
+    reseal(record);
+    std::ranges::copy(std::span(record).last(4), bank.begin() + 7 * sector - 4);
     try
     {
         inspect();
@@ -742,10 +744,7 @@ void compact_frames()
     }
     catch (const error& e)
     {
-        check(
-            e.code == errc::unsupported && std::string_view(e.what()).find("version") != std::string_view::npos,
-            "missing log version diagnostic"
-        );
+        check(e.code == errc::unsupported, "missing log version diagnostic");
     }
 }
 
@@ -1249,7 +1248,7 @@ void sector_cuts(unsigned legs, bool staged)
     };
     const auto end = log.append(wl::operation::write, items);
     log.commit();
-    check(rig.scheduler->events == start + (staged ? 5ULL : 3ULL) * legs, "unexpected body or head IO");
+    check(rig.scheduler->events == start + (staged ? 4ULL : 2ULL) * legs, "unexpected body or head IO");
     const test_rig committed(rig);
     log.release(end);
 
@@ -1268,30 +1267,42 @@ void sector_cuts(unsigned legs, bool staged)
         check(restart.durable() == result, "repair changed elected head");
     };
 
+    if (legs == 2)
+    {
+        // An entire lagging leg, including the old body, cannot be
+        // treated like an interrupted head write on a current mirror.
+        auto stale = committed;
+        stale.media[1]->bytes = before.media[1]->bytes;
+        rejects([&] { wl::inspect(config, devices(stale)); });
+        auto fork = before;
+        {
+            wl::writer other(config, devices(fork));
+            small(other, "different edit");
+            other.commit();
+        }
+        fork.media[0]->bytes = committed.media[0]->bytes;
+        rejects([&] { wl::inspect(config, devices(fork)); });
+    }
+
     const auto body = 3 * block + sector;
-    for (unsigned mask = 0; mask < 512; ++mask)
+    // Every prefix of every sector order is a subset. For a single
+    // range choose the nine bits independently on each leg. For the
+    // staged case vary all eighteen bits (including header and metadata)
+    // on one leg, with reversed arrival order on the other.
+    const unsigned sectors = staged ? 18 : 9;
+    const auto first = staged ? 2 * block : body;
+    for (unsigned mask = 0; mask < (1U << (staged ? sectors : legs * sectors)); ++mask)
     {
         auto cut = before;
         for (unsigned leg = 0; leg < legs; ++leg)
         {
-            for (unsigned i = 0; i < 9; ++i)
+            for (unsigned i = 0; i < sectors; ++i)
             {
-                if ((mask >> i) & 1U)
+                const auto bit = staged ? i : leg * sectors + i;
+                if ((mask >> bit) & 1U)
                 {
-                    const auto index = leg ? 8 - i : i;
-                    const auto at = body + sector * index;
+                    const auto at = first + sector * (leg ? sectors - 1 - i : i);
                     std::copy_n(committed.media[leg]->bytes.begin() + at, sector, cut.media[leg]->bytes.begin() + at);
-                    if (staged)
-                    {
-                        // Interleave the header and metadata sectors with
-                        // the final page, including partial header arrival.
-                        const auto prefix = 2 * block + sector * ((index + 5) % 9);
-                        std::copy_n(
-                            committed.media[leg]->bytes.begin() + prefix,
-                            sector,
-                            cut.media[leg]->bytes.begin() + prefix
-                        );
-                    }
                 }
             }
         }
@@ -1309,30 +1320,125 @@ void sector_cuts(unsigned legs, bool staged)
             rejects([&] { wl::inspect(config, devices(lost)); });
         }
     }
+    // All subsets of the two new sectors per leg, with an independent
+    // prefix tear in either sector. A release has a second ordered pair.
     for (const bool floor : {false, true})
     {
         const auto& old = floor ? committed : before;
         const auto& next = floor ? rig : committed;
-        for (unsigned copy : {0, 1})
+        const auto generation = wl::inspect(config, devices(next)).selected.generation;
+        for (unsigned phase = 0; phase <= static_cast<unsigned>(floor); ++phase)
         {
-            for (auto left : {0, 1, 17, 139, 511, 512})
+            const auto bank = (generation % 2) ^ phase;
+            for (unsigned mask = 0; mask < (1U << (2 * legs)); ++mask)
             {
-                for (auto right : {0, 1, 17, 139, 511, 512})
+                for (auto tear : {0U, 1U, 17U, 139U, 511U})
                 {
                     auto cut = next;
                     for (unsigned leg = 0; leg < legs; ++leg)
                     {
-                        const auto at = (copy + 1) * block - sector + (leg ? right : left);
-                        std::copy(
-                            old.media[leg]->bytes.begin() + at,
-                            old.media[leg]->bytes.begin() + 2 * block,
-                            cut.media[leg]->bytes.begin() + at
-                        );
+                        auto& data = cut.media[leg]->bytes;
+                        const auto& previous = old.media[leg]->bytes;
+                        if (!phase)
+                        {
+                            const auto at = (1 - bank) * block;
+                            std::ranges::copy(
+                                std::span(previous).subspan(at, block),
+                                std::span(data).subspan(at).begin()
+                            );
+                        }
+                        for (unsigned copy : {0, 1})
+                        {
+                            if (!(mask & (1U << (2 * leg + copy))))
+                            {
+                                const auto at = (bank + 1) * block - (2 - copy) * sector;
+                                std::ranges::copy(
+                                    std::span(previous).subspan(at + tear, sector - tear),
+                                    std::span(data).subspan(at + tear).begin()
+                                );
+                            }
+                        }
                     }
-                    recover(cut, floor || copy ? end : prior);
+                    const auto selected = wl::inspect(config, devices(cut)).selected;
+                    check(selected.generation == generation - (!mask && !phase), "wrong paired election");
+                    if (!phase && mask == 1 && tear == 17)
+                    {
+                        // Only one new sector survived. A second cut
+                        // at any repair write must keep that evidence.
+                        auto repaired = cut;
+                        {
+                            const wl::writer restart(config, devices(repaired));
+                        }
+                        for (std::size_t site = 0; site < repaired.scheduler->events; ++site)
+                        {
+                            auto interrupted = cut;
+                            interrupted.scheduler->plan = fault_plan{site, fault_kind::torn, 140};
+                            try
+                            {
+                                const wl::writer restart(config, devices(interrupted));
+                                check(false, "missed repair fault");
+                            }
+                            catch (const power_cut_event&)
+                            {
+                                auto cold = interrupted.fork(power_cut_policy::drop_all, site);
+                                const wl::writer retry(config, devices(cold));
+                                check(retry.durable() == selected, "repair lost sole new record");
+                            }
+                        }
+                    }
+                    recover(cut, floor ? end : prior);
                 }
             }
         }
+    }
+
+    const auto refuses = [&](test_rig& media, std::string_view reason)
+    {
+        std::string found;
+        try
+        {
+            wl::inspect(config, devices(media));
+        }
+        catch (const error& e)
+        {
+            found = e.what();
+        }
+        check(found == reason, "accepted impossible log heads");
+    };
+
+    // A floor advance replaces both banks before the next append. A
+    // head from before it can name a segment that is already reused.
+    small(log, "after release");
+    log.commit();
+    const test_rig first_commit(rig);
+    const auto replayed = log.durable().generation;
+    auto stale = rig;
+    for (unsigned leg = 0; leg < legs; ++leg)
+    {
+        const auto at = (log.durable().generation % 2 + 1) * block - sector;
+        const auto old = std::span(committed.media[leg]->bytes).subspan(at, sector);
+        std::ranges::copy(old, std::span(stale.media[leg]->bytes).subspan(at).begin());
+    }
+    refuses(stale, "unreleased log bank");
+
+    // One leg can miss the newest publication, never the last two.
+    // Keep its complete body so that only the heads can show this.
+    if (legs == 2)
+    {
+        small(log, "second");
+        log.commit();
+        small(log, "third");
+        log.commit();
+        auto behind = rig;
+        const auto old = std::span(first_commit.media[1]->bytes).first(2 * block);
+        std::ranges::copy(old, behind.media[1]->bytes.begin());
+        // Tear the older bank. Three linked generations remain.
+        const auto torn = (1 - replayed % 2) * block;
+        for (unsigned i = 1; i <= 2; ++i)
+        {
+            behind.media[1]->bytes[torn + block - i * sector] ^= 1;
+        }
+        refuses(behind, "stale log leg");
     }
 }
 

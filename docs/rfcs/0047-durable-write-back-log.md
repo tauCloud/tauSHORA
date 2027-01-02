@@ -8,7 +8,10 @@ native appends and logged extent references. Dirty pins and leg
 replacement remain proposals. No hardware qualification.
 [RFC 0052](0052-shorafs-grouped-installation.md) supersedes the
 version 2 log, fence and context numbers and extends the mounted
-edit limits for full-page overwrites.
+edit limits for full-page overwrites. [Paired heads](#why-both-heads-are-written)
+supersede its head layout and publication order for 512-byte logs.
+Drain and detach older compact logs with the old writer and bind fresh
+media. The 4 KiB log format is unchanged.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -53,7 +56,8 @@ hosts remain caller obligations.
    `append` copies one transaction and returns its prospective anchor.
    `commit` covers all pending transactions and returns the durable
    anchor. Destruction discards pending work. A full group can be
-   committed and retried. A full ring needs a release.
+   committed and retried. A full ring needs a release. With a request
+   mutex, only append and reading the durable head may overlap commit.
 3. Call `release` between groups with the exact anchor of a committed
    transaction that the caller has durably consumed. Release also
    requires all references to the old bytes to be gone. The writer
@@ -61,8 +65,8 @@ hosts remain caller obligations.
    It cannot establish HDD durability. A mistaken release can destroy
    the only copy on reuse.
 4. `inspect` checks quiescent media without writing. It returns the
-   selected head and each copy's generation. Zero denotes a missing or
-   CRC-invalid copy. Optional `recovery_points` supply H and R as exact
+   selected head and each bank's generation. Zero denotes a missing,
+   torn or split bank. Optional `recovery_points` supply H and R as exact
    anchors. Without them the protected interval starts at F. The reader
    verifies the interval on each leg before a second pass delivers
    whole transactions above H (or F) to the visitor. Discard the result
@@ -114,12 +118,9 @@ the old writer before changing versions. Bind fresh log files.
 * Each nonempty commit or release publishes a separate generation.
   Persist the entire body on each leg. Adjacent frames in one segment
   can share a transfer up to 128 KiB. A single transfer can use FUA.
-  Otherwise write all ranges and flush the leg. Wait for both legs
-  before writing A with FUA, then wait for every
-  A before writing B with FUA. A release needs only the head phases.
-  Format and repair write full 4 KiB slots. Ordinary updates write
-  the last alignment unit of each slot. It holds all changing fields
-  and the CRC over the entire slot. Optional readback checks the complete slot.
+  Otherwise write all ranges and flush the leg. Wait for every leg
+  before [publishing the heads](#why-both-heads-are-written). A release
+  needs only the head phases. Optional readback checks complete slots.
   Both legs must report `independent_member_io()` for parallel dispatch.
   Queue the second leg to one worker. If the first leg finishes before
   the worker starts, the caller takes the queued work. Drain the
@@ -137,7 +138,7 @@ the old writer before changing versions. Bind fresh log files.
 * A CRC-valid head is evidence. Reject wrong bindings, unknown formats,
   conflicts, gaps and missing referenced data. Adjacent generations must
   be linked and fit the write order. Only D or F can advance in a
-  generation. Two complete legs a generation apart violate that order.
+  generation. Check the phase rules for the bound alignment.
   A torn head can be replaced from a valid sibling. Each required leg
   must have at least one valid head and verify the whole selected span.
   Read errors, short reads or a damaged body on one leg stop normal
@@ -150,29 +151,56 @@ the old writer before changing versions. Bind fresh log files.
 
 ### Why both heads are written
 
-With alternating copies a successful generation g can leave A = g and
-B = g−1. If A later fails its CRC, the survivor looks like a cut while
-writing A before g was acknowledged. The body can be complete in both
-cases. A returning leg from g−1 can also agree on the lower head. Picking
-g−1 loses a possible success. Refusing every such tear would prevent
-recovery from an ordinary power cut on a single device or survivor.
-There is no independent witness of every sync. Keep both FUA phases.
+The frame chain proves integrity up to a known end. It cannot supply
+that end. A cut leaving eight of nine sectors and a later loss of the
+ninth sector after a successful FUA can leave identical bytes. Stopping
+at the last valid frame silently loses a success in the second case.
+A complete first frame of a torn multi-frame group can also pass its
+checks. Keep a separate publication after the body on **all** legs.
 
-After success both copies on each leg name g. A cut during body writes
-or flushes leaves both intact. During phase A every B is still g. During
-phase B every A is already g+1. Either leg can finish first or tear in
-each phase. Require one readable head per leg. If two generations occur,
-require one of those phase patterns, the predecessor link, a legal D or F
-advance and a verified chain from the older floor through the higher end
-on every leg. A complete stale pair opposite a complete new pair fits
-neither phase. If the higher head has a bad body, refuse assembly.
+**512-byte alignment (version 4).** Keep two 4096-byte banks at offsets
+0 and 4096. Each holds two independent 2048-byte records. Concatenate
+sectors 0–2 and 6 for the first, 3–5 and 7 for the second. Each record
+has the immutable fields below with version 4 and zero fill to 1536
+bytes, followed by the same 512-byte mutable suffix. Use copy number
+`2 * bank + index` and a CRC over the record. Include the new version
+in genesis and common digests. Frame encoding stays at version 3.
 
-Repair flushes the verified contents, fills only missing or lagging A
-copies, waits, then does the same for B. It leaves the selected source
-intact. A second cut therefore preserves the same highest head and fits
-the same phase rules. Reuse cannot have started under a partially
-published F. These arguments assume honest durability, a stable current
-image and detection of torn writes by the checksums.
+Format both banks at generation 1. For an append of generation g write
+sectors 6 and 7 of bank `g % 2` together with one 1024-byte FUA per leg.
+Wait for all legs before acknowledging. For a floor advance write that
+bank first everywhere, then the opposite bank everywhere. Wait for both
+phases before reuse. A subsequent append always leaves the last
+acknowledged bank intact. No atomic 1024-byte write is assumed.
+
+* A cut during the body leaves the heads unchanged. Ignore everything
+  beyond the selected end, even a complete frame from a previous try.
+  During publication either new sector can independently prove the
+  whole group. All its dependencies were already durable. A torn sector
+  can leave an old record, a new one or a failed CRC.
+* Up to three consecutive generations can coexist during an update.
+  The oldest two must share F. Check equality within each generation,
+  predecessor links, transitions and every committed anchor by parsing
+  from the oldest floor. Each leg must have a valid record at most one
+  generation behind the highest and verify **through the highest end**.
+  A complete older bank on one leg is possible before its FUA. A stale
+  body, fork, wrong lap or gap fails assembly.
+* Flush before repair. Keep valid source sectors untouched. Repair
+  changed sectors of the selected bank first, verify, then repair the
+  other bank. A cut during repair preserves the selected source.
+  Two intact banks with the newest generation in its designated bank
+  and the predecessor at the same floor need no repair.
+
+After success either record survives the loss of one sector. This
+assumes independent 512-byte failure units, detected tears, stable
+media and honest persistence. Losing both newest records on every
+available leg can look like a cut before publication. Adjacent sectors
+can share a larger physical failure unit. Use 4096-byte alignment there.
+
+**4096-byte alignment (version 3).** Write A everywhere with FUA, wait,
+then B everywhere with FUA and wait. During A every B is still old.
+During B every A is new. Two complete legs a generation apart violate
+this order. Repair missing or lagging A copies before B.
 
 ### Version 2 bytes
 
@@ -945,8 +973,8 @@ Use little-endian fixed-width fields, length-prefixed strings, 16-byte
 UUIDs, u64 counters and offsets, u32 lengths within a segment. Zero
 reserved bytes and alignment padding. Check sizes, arithmetic, version,
 feature bits and bounds before allocating or following an address. Stop
-before any counter wraps. Each leg has two separately written 4 KiB
-superblocks A and B, then the same ring of N equal segments (suggested
+before any counter wraps. Each leg has two 4 KiB head banks
+[as above](#why-both-heads-are-written), then N equal segments (suggested
 8 MiB each). Use the smaller leg's geometry.
 
 | Object | Fields and validation |
@@ -987,15 +1015,19 @@ survivor separately.
    other files. Close a group promptly at a waiter, timer or byte limit.
    Later arrivals cannot postpone the cut. Concurrent callers may share
    a commit. A covered cut needs no I/O after checking the error latch.
+   The shared FUSE receiver can freeze the current buffers and pass
+   reception while waiting for log I/O. Later funded inline edits use
+   separate buffers and pinned images. Charge both groups against the
+   old D and F. Hold staging, native submissions and retirement until
+   publication returns. Only the frozen prefix advances D.
 3. Serialize all head changes, including reclamation, through one
    committer. First satisfy the HDD dependencies below. On each leg
    write all frames through the cut, then **flush that leg and wait**.
    If a single FUA write covers the entire body on that leg, waiting for
    it satisfies this step. There can be no other pending range, including
    padding or a segment header. Once all legs finish, publish the new
-   end and digest by writing A with FUA on all
-   legs, waiting, then B with FUA on all legs and waiting. Never start
-   the next generation while copies disagree. A multi-range flush matters
+   end and digest using the [bound head protocol](#why-both-heads-are-written).
+   Finish publication before starting another. A multi-range flush matters
    because FUA alone need not order earlier writes
    (`include/tau/shora/device/device.hpp:46-57`). The mirrored phases
    can run concurrently across devices.
@@ -1276,10 +1308,9 @@ the recovered tree and a move needs no Optane redo.
    read-only export, check-as-current, repair and automatic clearing.
    A diagnostic can report the binding and last HDD cut. Never create
    a replacement empty log on open.
-3. Match all identities and geometry against the HDD roster. With both
-   copies valid, require the same common generation and contents or
-   adjacent generations linked by the predecessor digest. A torn copy
-   may leave only one valid block. Take the highest certified head
+3. Match all identities and geometry against the HDD roster. Require
+   matching contents within each generation and consecutive generations
+   linked by predecessor digests. Take the highest certified head
    across current legs consistent with this protocol. A higher valid
    header with unverifiable referenced bytes requires refusal. Reject
    conflicting heads, impossible gaps and ambiguous freshness. Apply
@@ -1312,7 +1343,7 @@ the recovered tree and a move needs no Optane redo.
 | During direct HDD append or its flush | No new log reference. Keep recovered native allocation state. Reclaim unreachable bytes through GC. |
 | After direct HDD flush, before log publication | Old filesystem mapping. A later valid head must reference only durable extents. |
 | During frames, PAD, wrap or body flush | Old certified head. Ignore the incomplete suffix. |
-| During A or B, or before reply | Old or complete new group according to the surviving head. A returned success survives on every required leg. |
+| During head publication or before reply | Old or complete new group according to the surviving head. A returned success survives on every required leg. |
 | After CARRY, before HDD installation | Old base plus suffix, possibly including an identical copy. |
 | During member writes, barrier, journal FUA or checkpoint | Native recovery selects the old or new edit including its H and R. Discard placement guesses and use recovered write pointers and native remap. |
 | After native commit, before F, or during segment reuse | Replay above recovered H. Reuse waits for durable F. Lap, position and chain checks reject old bytes. |

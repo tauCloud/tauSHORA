@@ -102,9 +102,11 @@ public:
 
     void sync(logged_session& session, std::mutex& mutex)
     {
+        // Gathering can pass the receive turn before we start I/O.
+        const bool foreground = pass_receiver != nullptr;
         if (!through_ && !queued())
         {
-            session.sync();
+            session.sync(foreground);
             return;
         }
         const auto cut = session.stats();
@@ -128,7 +130,7 @@ public:
         }
         if (session.stats().committed < cut.visible)
         {
-            session.sync();
+            session.sync(foreground);
         }
     }
 };

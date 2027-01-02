@@ -7,9 +7,15 @@ using frame_index = std::deque<std::pair<anchor, digest>>;
 
 anchor genesis(const binding& config);
 digest common_digest(const binding& config, const head& value);
-byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy);
+byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t bank);
 std::optional<std::uint32_t> head_alignment(const byte_buffer& block);
-std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy);
+std::optional<head> decode_head(
+    const binding& config,
+    const byte_buffer& block,
+    std::uint32_t leg,
+    std::uint32_t bank,
+    unsigned copy = 0
+);
 
 std::uint64_t physical(const binding& config, std::uint64_t position);
 byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::size_t length);
@@ -32,7 +38,7 @@ anchor encode(
 );
 
 // Scan from the older floor, if any. This also proves the relationship
-// between two adjacent generations interrupted during publication.
+// between adjacent generations interrupted during publication.
 void scan(
     const binding& config,
     const storage_device& device,
@@ -40,6 +46,7 @@ void scan(
     const head& selected,
     const recovery_points& points,
     const visitor& visit = {},
-    frame_index* retained = nullptr
+    frame_index* retained = nullptr,
+    std::optional<anchor> intermediate = {}
 );
 } // namespace tau::shora::write_log::format_v3

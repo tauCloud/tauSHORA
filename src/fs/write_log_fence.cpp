@@ -175,17 +175,6 @@ auto acquire_logs(const wl::devices& logs)
     return leases;
 }
 
-void require_complete(const wl::binding& config, const wl::inspection& checked)
-{
-    for (unsigned leg = 0; leg < config.legs; ++leg)
-    {
-        for (auto generation : checked.generations[leg])
-        {
-            require(generation == checked.selected.generation, errc::corrupt, "incomplete write log heads");
-        }
-    }
-}
-
 // Only a zero-to-genesis tear is a candidate for finishing format.
 // Validate every copy before changing any. Never repair a bound log.
 bool check_heads(const wl::binding& config, const wl::devices& logs, bool preparing)
@@ -212,9 +201,16 @@ bool check_heads(const wl::binding& config, const wl::devices& logs, bool prepar
                 {
                     return false;
                 }
+                // A torn bank can already contain one complete genesis
+                // record. Reject any other valid binding or generation.
+                const unsigned records = config.alignment == wl::sector_bytes ? 2 : 1;
+                for (unsigned i = 0; i < records; ++i)
+                {
+                    const auto record = codec::decode_head(config, bytes, leg, copy, i);
+                    require(!record || *record == empty, errc::invalid, "nonempty write log");
+                }
                 require(
-                    !codec::decode_head(config, bytes, leg, copy)
-                        && std::ranges::equal(bytes, expected, [](auto a, auto b) { return !a || a == b; }),
+                    std::ranges::equal(bytes, expected, [](auto a, auto b) { return !a || a == b; }),
                     errc::invalid,
                     "write log device is not blank or has a different binding"
                 );
@@ -420,7 +416,7 @@ scrub_report write_log_fence::repair(const zoned_file_set& members, const std::s
     {
         const logged_session view(members, volume, logs, logged_session::mode::read_only);
         const auto& s = *view.state_;
-        require_complete(config, s.inspected);
+        require(s.inspected.complete, errc::corrupt, "incomplete write log heads");
         auto& cold = *s.array;
         require(
             cold.store_.log_fence() == fence && cold.store_.sequence() == store.sequence()
@@ -543,7 +539,7 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         errc::invalid,
         "write log needs drain"
     );
-    require_complete(config, checked);
+    require(checked.complete, errc::corrupt, "incomplete write log heads");
     encoder record;
     record.u64(origin);
     record.u64(target);

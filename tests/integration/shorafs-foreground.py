@@ -12,6 +12,7 @@ from random import Random
 from runpy import run_path
 import socket
 from statistics import median
+from threading import Barrier
 from struct import pack, unpack_from
 import subprocess
 import tempfile
@@ -273,27 +274,57 @@ def trial(binary, directory, args):
             profile()
 
 
+def concurrent_sync(root, pages):
+    # Each lane owns one page in a shared file and one private file.
+    ready = Barrier(len(pages), timeout=60)
+
+    def lane(i):
+        with mmap.mmap(-1, PAGE) as buf:
+            buf[:] = pages[i]
+            for name, off in (("shared", i * PAGE), (str(i), 0)):
+                fd = os.open(root / name, FLAGS)
+                try:
+                    ready.wait()
+                    require(os.pwrite(fd, buf, off) == PAGE, "short concurrent write")
+                    os.fdatasync(fd)
+                finally:
+                    os.close(fd)
+
+    with ThreadPoolExecutor(max_workers=len(pages)) as clients:
+        list(clients.map(lane, range(len(pages))))
+
+
+def seed_sync(send, count):
+    shared = driver["create"](send, b"shared")
+    for i in range(count):
+        driver["write"](send, shared, i * PAGE, bytes(PAGE))
+        driver["write"](send, driver["create"](send, str(i).encode()), 0, bytes(PAGE))
+
+
 def mounted_recovery(binary, args):
     opts = ["--workers", "32", "--kernel-cache", "--no-open", "--cache-bytes", "0"]
     if args.clone_fd:
         opts.append("--clone-fd")
     if args.uring:
         opts.extend(["--fuse-uring-depth", str(args.uring)])
+    pages = [bytes([i + 1]) * PAGE for i in range(32)]
     for legs in (1, 2):
         for unit in (512, 4096):
             with driver["volume"](binary, legs=legs, log_block=unit) as (mount, member, detach):
                 with mount("--drain-log") as send:
                     file = driver["create"](send)
                     driver["write"](send, file, 0, bytes(2 * PAGE))
+                    seed_sync(send, len(pages))
                 path = member.parent / "mnt" / "file"
                 content = Random(unit + legs).randbytes(2 * PAGE)
-                with mount(*opts, kernel=True) as daemon, mmap.mmap(-1, PAGE) as data:
+                with mount(*opts, "--parallel-reads", kernel=True) as daemon, mmap.mmap(-1, PAGE) as data:
                     fd = os.open(path, FLAGS)
                     try:
                         for off in (PAGE, 0):
                             data[:] = content[off:off+PAGE]
                             require(os.pwrite(fd, data, off) == PAGE, "short mounted write")
                             os.fdatasync(fd)
+                        concurrent_sync(path.parent, pages)
                         daemon.kill()
                         require(daemon.wait(timeout=30) == -9, "expected daemon loss")
                     finally:
@@ -313,6 +344,9 @@ def mounted_recovery(binary, args):
                         os.close(fd)
                 with mount("--drain-log") as send:
                     driver["compare"](send, driver["opened"](send), content)
+                    driver["compare"](send, driver["opened"](send, b"shared"), b"".join(pages))
+                    for i, page in enumerate(pages):
+                        driver["compare"](send, driver["opened"](send, str(i).encode()), page)
                 detach()
                 print("PASS mounted fdatasync, daemon loss, replay and detach", legs, unit, flush=True)
 
@@ -338,7 +372,7 @@ def regression(binary):
                     # No old head probes, body or head comparisons, or write for a covered sync.
                     last = next(j for j, call in enumerate(calls) if call[0] in ("W", "D"))
                     calls = calls[last:]
-                    expected = [(PAGE + unit), unit, unit] * 2
+                    expected = ([PAGE + unit, 2 * unit] if unit == 512 else [PAGE + unit, unit, unit]) * 2
                     require([int(call[2]) for call in calls] == expected and all(c[0] == "D" for c in calls), calls)
                 parent, child = socket.socketpair()
                 parent.settimeout(10)

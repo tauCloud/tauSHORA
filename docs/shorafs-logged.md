@@ -946,8 +946,8 @@ The member hit 17, 23 and 15 delayed barriers before the change and
 18, 18 and 15 after, including drain. The overwrite tail got worse
 here but not in the mounted rounds above.
 Creates and appends got faster in this run. Builds, tests and parts
-of the two runs overlapped. A log commit still needs three barriers
-on the shared storage. These timings do not isolate the injected
+of the two runs overlapped. These runs used three log barriers
+per commit on shared storage. These timings do not isolate the injected
 delay or establish a win over RAID+XFS.
 
 With `--case overlap` the earlier binary timed out on a request at a

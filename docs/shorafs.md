@@ -71,9 +71,10 @@ attribute records at unchanged size.
 Other inline turns take up to 1,024 records, or up to 2,560
 with at least 16 MiB dirty and no inline append burst. Each turn
 replays at most 128 MiB of direct overwrites including hidden versions.
-Drain and detach version 2 logs with the previous writer. New bindings
-require version 3 logs. A bound filesystem uses context 6 when
-anchored and context 7 while it has [slot deltas](rfcs/0053-shorafs-slot-deltas.md).
+New bindings use version 4 heads for 512-byte logs and version 3
+for 4096-byte logs. Drain and detach older formats with their writer.
+A bound filesystem uses context 6 when anchored and context 7 while it has
+[slot deltas](rfcs/0053-shorafs-slot-deltas.md).
 After an overwrite batch starts a suffix, every edit appends to it.
 Reopen reads the base and suffix into a shared table. Budget 64 bytes
 per logical slot plus directories and modified chunks. Drain and
@@ -110,9 +111,10 @@ Up to 16 MiB of direct writes can queue behind a funded pack in the
 same zone. Refused direct writes retry in order of arrival. Any other
 request short of credits yields to funded requests and
 retries after each turn. A full ring can require several turns to
-release a segment. Large reads, log commits, large ZERO_RANGE or GC
+release a segment. Large reads, native barriers, large ZERO_RANGE or GC
 can still stall the queue. Concurrent writes already queued at sync
-can share a log commit. See the
+can share a log commit. During foreground log I/O the shared receiver
+can admit funded inline writes for the next commit. See the
 [latency model](shorafs-logged.md#mounted-worker-latency) and
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.

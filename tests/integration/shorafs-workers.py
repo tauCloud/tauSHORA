@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from runpy import run_path
+import select
 import socket
 from struct import pack, unpack_from
 import subprocess
@@ -81,34 +82,60 @@ def checks(binary):
             for n in range(1, 17):
                 pending[driver["write"](send, file, n, expected[n:n+1], flags=FLAGS, wait=False)] = 24
                 pending[barrier()] = 16
-            require(not send.reply_ready(), "premature reply")
-            # Stop before each of the original commit's three durable writes.
-            for _ in range(2):
-                os.write(parent.fileno(), b"R")
-                require(parent.recv(1) == b"B" and not send.reply_ready(), "premature sync")
-            os.write(parent.fileno(), b"R")
-            require(send.receive() == pack("IiQ", 16, 0, first), "wrong initial reply")
-            require(parent.recv(1) == b"B", "no second cut")
+            # No kernel inode lock on pipes. Even with the first body
+            # held all later WRITEs must finish. No sync may finish.
             for _ in range(16):
+                require(select.select([send.pipes[0]], [], [], 5)[0], "log I/O blocked WRITE admission")
                 reply = send.receive()
                 length, code, seq, size = unpack_from("IiQI", reply)
                 require(length == pending.pop(seq) == 24 and not code and size == 1, "wrong grouped write")
-            require(not send.reply_ready(), "sync before group body")
-            for _ in range(2):
-                os.write(parent.fileno(), b"R")
-                require(parent.recv(1) == b"B" and not send.reply_ready(), "sync before both heads")
-            # A third cut would hit the gate again and time out.
+            require(not send.reply_ready(), "premature sync")
+            os.write(parent.fileno(), b"R")
+            require(parent.recv(1) == b"B" and not send.reply_ready(), "sync before first pair")
+            os.write(parent.fileno(), b"R")
+            require(send.receive() == pack("IiQ", 16, 0, first), "wrong initial reply")
+            require(parent.recv(1) == b"B" and not send.reply_ready(), "missing second body")
+            os.write(parent.fileno(), b"R")
+            require(parent.recv(1) == b"B" and not send.reply_ready(), "sync before second pair")
+            # Retirement can publish a floor before all waiters run.
+            link.unlink()
             os.write(parent.fileno(), b"R")
             while pending:
                 reply = send.receive()
                 length, code, seq = unpack_from("IiQ", reply)
                 require(length == pending.pop(seq) and not code, "lost, duplicate or failed completion")
-            link.unlink()
+        commits = [packet for _, _, packet, event in driver["wait_events"](trace) if packet and event == "log"]
+        require(len(commits) == 4, ("unexpected foreground barriers", commits))
         tids = {tid for _, tid, packet, event in driver["wait_events"](trace) if packet and event == "guard"}
-        require(len(tids) == 1, ("receiver changed on hot burst", tids))
+        require(len(tids) > 1, ("no receiver handoff at held commit", tids))
         with mount("--read-only") as send:
             driver["compare"](send, driver["opened"](send), expected)
-        print("PASS one hot receiver, 16 WRITE/fdatasync pairs in one cut, restart after reply", flush=True)
+        print("PASS 16 WRITEs during a held commit, one further cut, restart after reply", flush=True)
+
+        # Let the first body reach media, then fail its publication
+        # while a second group is visible. Fail every waiter and fence.
+        parent, child = socket.socketpair()
+        parent.settimeout(30)
+        with parent, child, mount(*workers, crash=True, barrier=(link, child)) as send:
+            file = driver["opened"](send, flags=FLAGS)
+            ino, fh = file
+            link.symlink_to(leg)
+            driver["write"](send, file, 0, bytes(PAGE), flags=FLAGS)
+            first = barrier()
+            require(parent.recv(1) == b"B", "missing body")
+            os.write(parent.fileno(), b"R")
+            require(parent.recv(1) == b"B", "missing head")
+            driver["write"](send, file, 0, b"x" * PAGE, flags=FLAGS)
+            second = barrier()
+            require(not send.reply_ready(), "sync before failed publication")
+            parent.close()
+            replies = {send.receive(), send.receive()}
+            require(replies == {pack("IiQ", 16, -errno.EIO, seq) for seq in (first, second)}, replies)
+            send(20, ino, pack("QII", fh, 1, 0), error=errno.EIO)
+            link.unlink()
+        with mount("--read-only") as send:
+            driver["compare"](send, driver["opened"](send), expected)
+        print("PASS failed head fences both groups and preserves previous cut", flush=True)
 
 
 def run(binary, workers, args):

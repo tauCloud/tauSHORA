@@ -6,7 +6,7 @@ namespace tau::shora
 // on a small ring, but is itself bounded by max_group_bytes.
 void logged_session::state::prepare_images(std::size_t count) const
 {
-    const auto spare = image_limit - std::min(image_limit, pending.size() + images.size());
+    const auto spare = image_limit - std::min(image_limit, pending.size() + committing.size() + images.size());
     const auto need = std::max(count, images.size() + std::min(spare, count));
     while (images.size() < need)
     {

@@ -46,14 +46,15 @@ def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_t
                 daemon.wait()
 
 
-def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2, log_block=512):
+def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2, log_block=512, preallocate=False):
     if not logged:
         return []
     require(version == 3, "--logged requires --format 3")
     logs = [members[0].with_name(f"write-log-{i}") for i in range(legs)]
     quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=90)
+    allocation = ["--preallocate"] if preallocate else []
     for log in logs:
-        subprocess.run([cli, "fs", "log-create", log, str(size)], **quiet)
+        subprocess.run([cli, "fs", "log-create", *allocation, log, str(size)], **quiet)
     single = ["--single"] if legs == 1 else []
     result = subprocess.check_output([cli, "fs", "log-bind", "files", "--log-block", str(log_block),
                                       *single, *logs, *members], timeout=90)

@@ -130,15 +130,22 @@ by partial updates. Recovery still reads metadata proportional to the
 graph and log bytes proportional to the backlog.
 
 For a [bound log commit](rfcs/0047-durable-write-back-log.md#why-both-heads-are-written),
-persist the entire body on every leg before head A, and A everywhere
-before B. A single range FUA can cover a complete body. Multiple ranges
-require a flush. The writer may submit sealed ranges of an independent
-prefix early. No range containing a native reference can precede its
-array barrier. Unpublished bytes beyond the elected end are ignored.
-A successful sync waits for B on every leg. Ordinary
-commits rely on honest persistence completions and stable, exclusive
-media. A silently dropped write can first surface at replay or when
-reading an image. Damage to a published chain fails assembly.
+persist the entire body on every leg before publishing its end. A single
+range FUA can cover a complete body. Multiple ranges require a flush.
+The writer may submit sealed ranges of an independent prefix early.
+No range containing a native reference can precede its array barrier.
+Unpublished bytes beyond the elected end are ignored.
+A 512-byte log alternates banks. One 1024-byte FUA publishes two
+separately checked sectors. A 4096-byte log writes A everywhere before
+B. Sync waits for all head writes on every leg. New inline writes can
+join the next group during that wait. Failure fences both groups.
+
+This assumes honest persistence, stable exclusive media and independent
+failure units at the bound alignment. A torn publication leaves the prior
+bank intact. Either new record certifies the complete body. Losing both
+new sectors on all available copies can hide a success. A silently
+dropped write can first surface at replay or when reading an image.
+Damage within the elected chain fails assembly. Never shorten it.
 
 The validated name index, free-word summaries and subtree allocation
 counts are volatile. During installation the visible log edits hide

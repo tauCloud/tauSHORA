@@ -15,8 +15,9 @@ serves small requests. The others sleep. A cold read, large transfer,
 synchronous write, native sync wait or credit retry passes reception
 to the most recently parked worker. If all are busy the first finisher
 takes over. Buffers stay with their callbacks. There is no spin.
-The guard still covers each edit and log publication. A guard holder
-doing I/O can still stall the queue.
+The guard covers edits and the switch to the new durable prefix. A
+foreground FSYNC can release it for log I/O. The installer and native
+barriers can still stall the queue.
 
 A file FSYNC can look ahead through at most 32 packets including itself.
 Only immediately readable small WRITEs and file FSYNCs join the burst.
@@ -27,6 +28,33 @@ sync replies leave the guard first. No worker waits for a batch to fill.
 Each saved packet stays with reception until its own callback starts.
 A terminating READ, LOOKUP, GETATTR or STATFS can go first. A sync on
 another file still covers the visible prefix, including native references.
+
+With cached opens, [Linux 6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L464-L529)
+holds the inode lock across FUSE_FSYNC until the reply. The
+[write path](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L1321-L1358)
+also takes it for direct I/O. Threads sharing an inode cannot queue
+concurrent FSYNC packets there. Different inodes and the dispatch pipes
+can. A longer batching delay can extend the kernel lock hold.
+
+A 4 KiB inline WRITE prepares the page before the guard, appends to the
+visible group and replies. The caller wakes and issues fdatasync. After
+admission and any native dependencies, a lone compact commit inside a
+segment uses one 4608-byte body FUA, then one 1024-byte head FUA per leg.
+Independent mirrors overlap within each phase. While one callback waits,
+a spare can receive WRITEs for the next cut. A covered sync checks the
+error latch and replies without device I/O.
+
+| One in-segment 4 KiB overwrite | Single leg | Mirror | Ordered phases |
+|---|---:|---:|---:|
+| Previous 512-byte log | 3 FUAs | 6 FUAs | 3 |
+| Paired 512-byte heads | 2 FUAs | 4 FUAs | 2 |
+| 4096-byte log | 3 FUAs | 6 FUAs | 3 |
+
+These are device interface calls. Linux uses `pwritev2(RWF_DSYNC)`
+for a log FUA with no explicit flush. Rejection falls back to a write
+and fsync. Multiple body ranges take one flush per leg before the head
+phase, including any ranges staged during WRITE. Floor publication takes
+two more FUAs per leg when space is released.
 
 Admission and session waits pass the receive turn before sleeping.
 During native submission, published names, attributes, space and pinned
@@ -89,7 +117,8 @@ depth-32 writes from 36,132 to 55,856/s with one sender and 40,902 to
 at depth 32 and fell from 24,136 to 23,196/s at depth 1.
 
 The cut test holds a log commit, queues 16 interleaved writes and syncs,
-checks one further body and both heads, then kills and reopens. Mixed
+checks all WRITE replies before release and one further body and head
+pair, then kills and reopens. Mixed
 runs hold a separate log read and delay native shard reads by 1 ms,
 one 4 KiB read per 128 writes. The client checks replies and restart data.
 
@@ -104,10 +133,23 @@ built with `-Denable-custom-io=true`.
 bin=bld/linux/x86_64/release
 testdir=tests/integration
 python3 -B "$testdir/shorafs-workers.py" "$bin" --check
+python3 -B "$testdir/shorafs-log-sync.py" "$bin" --direct --before "$old_bin"
 python3 -B "$testdir/shorafs-waits.py" "$bin"
 python3 -B "$testdir/shorafs-workers.py" "$bin" --before "$old_bin" --runs 7 --sync 1024
 python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --classic --sync 1024
 python3 -B "$testdir/shorafs-workers.py" "$bin" --mixed --workers 2,32 --senders 1,4,32 --sync 512
+```
+
+For the sync matrix use an existing disposable mount with
+`--kernel-cache --no-open --workers 32 --parallel-reads` and room for
+32 GiB plus free space for rewrites. Repeat on freshly bound media per
+build. The pipe run uses a small working set and reports pair latency.
+The mount uses fio libaio at depth one per job and reports sync latency.
+Both include 512-byte appends and create, write, fsync and close.
+
+```sh
+python3 -B "$testdir/shorafs-foreground.py" "$bin" --check --mounted
+python3 -B "$testdir/shorafs-log-sync.py" "$bin" --mount "$mnt" --seconds 30 --size-mib 32768
 ```
 
 For a real mount with fio, run the worker sweep then compare no-open,

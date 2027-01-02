@@ -31,7 +31,7 @@ PAGE = 4096
 
 
 @contextmanager
-def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirty=False, log_block=512):
+def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirty=False, log_block=512, direct=False):
     with tempfile.TemporaryDirectory(prefix="shorafs-log-") as tmp:
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
@@ -56,10 +56,12 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirt
         call(cli, "native-volume-create", "files", volume_zones, *members)
         arena = [] if layout else ["--metadata-pages", pages]
         call(binary / "shorafs", "mkfs", "files", "--format", 3, *arena, *members)
-        logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs, log_block=log_block)
+        logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs, log_block=log_block, preallocate=direct)
 
         @contextmanager
         def mount(*opts, kernel=False, instrumented=False, **kwargs):
+            if direct and logs:
+                opts = ("--log-direct", *opts)
             if kernel:
                 point = Path(tmp) / "mnt"
                 point.mkdir(exist_ok=True)
@@ -237,11 +239,11 @@ def groups():
                 link.unlink()
                 compare(send, file, expected)
             pump.join()
-        # One body flush and two head flushes per single-leg commit.
-        require(len(barriers) % 3 == 0 and 6 <= len(barriers) < 3 * len(expected), barriers)
+        # One body barrier and one pair per compact single-leg commit.
+        require(len(barriers) % 2 == 0 and 4 <= len(barriers) < 2 * len(expected), barriers)
         with mount("--read-only") as send:
             compare(send, opened(send), expected)
-        print("PASS", len(expected), "synchronous writes in", len(barriers) // 3, "commits", flush=True)
+        print("PASS", len(expected), "synchronous writes in", len(barriers) // 2, "commits", flush=True)
 
 
 def overlap():
@@ -1386,7 +1388,7 @@ def wait_rows(output, trace, windows, kind, trial):
                          sum(waits.values()), "|".join(waits)])
         require(not waits and not values[3], ("unexpected credit or member wait", i, waits, values))
         if args.hold:
-            require(delay == stop-start and logs == 3, ("lost held barrier or log commit", i, delay, logs))
+            require(delay == stop-start and logs == 2, ("lost held barrier or log commit", i, delay, logs))
 
 
 def delayed(output=None):

@@ -63,7 +63,16 @@ struct counted_device final : storage_device
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> data) override
     {
         ++calls.fua;
-        calls.head_bytes += data.size();
+        // A one-range body uses FUA too. Classify by position so
+        // ring traffic includes isolated synchronous writes.
+        if (offset < 2 * wl::block_bytes)
+        {
+            calls.head_bytes += data.size();
+        }
+        else
+        {
+            calls.body_bytes += data.size();
+        }
         device->write_fua(offset, data);
     }
 };

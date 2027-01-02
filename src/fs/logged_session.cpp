@@ -871,7 +871,7 @@ bool logged_session::wait_for_flush()
     return true;
 }
 
-void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
+void logged_session::state::sync(std::unique_lock<std::mutex>* guard, bool foreground_sync)
 {
     live();
     // A worker can commit our cut and open another queue before this
@@ -897,6 +897,7 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
                 guard->lock();
             }
             failed = true;
+            publishing = flushing = false;
             submitted.notify_all();
         };
         try
@@ -926,8 +927,26 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
                     submitted.notify_all();
                 }
             }
-            space.committed = writer->commit().lsn;
-            commit_images();
+            // Only an external sync can yield here. Internal commits
+            // can own a provisional edit or a frozen installation plan.
+            // While a native snapshot is exposed, its owner waits for
+            // this publication before retiring the snapshot.
+            if (foreground_sync && request_mutex && (!busy || reader))
+            {
+                publishing = flushing = true;
+                committing.splice(committing.begin(), pending);
+                before_wait();
+                space.committed = writer->commit(request_mutex).lsn;
+                images.splice(images.begin(), committing);
+                publishing = flushing = false;
+                submitted.notify_all();
+                live();
+            }
+            else
+            {
+                space.committed = writer->commit().lsn;
+                commit_images();
+            }
         }
         catch (const error& e)
         {
@@ -952,9 +971,9 @@ bool logged_session::submitting() const
     return state_->submitting;
 }
 
-void logged_session::sync()
+void logged_session::sync(bool foreground_sync)
 {
-    state_->sync();
+    state_->sync(nullptr, foreground_sync);
 }
 
 void logged_session::close()
@@ -1006,14 +1025,7 @@ void logged_session::audit()
         shora_fs::log_access::audit
     );
     const auto head = wl::inspect(s.config, s.logs, checked.log_points_);
-    valid(head.selected == s.writer->durable());
-    for (unsigned i = 0; i < s.config.legs; ++i)
-    {
-        for (auto generation : head.generations[i])
-        {
-            valid(generation == head.selected.generation);
-        }
-    }
+    valid(head.complete && head.selected == s.writer->durable());
     s.failed = false;
 }
 
@@ -2218,6 +2230,10 @@ logged_session::drain_result logged_session::state::drain(
     std::uint64_t start_ns
 )
 {
+    if (request_mutex)
+    {
+        await_submission([&] { return failed || !flushing; });
+    }
     writable();
     // Any wait for a submission yields the request mutex, and a worker
     // can start a turn there. Only that worker may finish it. Repeat a
@@ -2852,18 +2868,24 @@ void logged_session::state::member_work(
         live();
         reader = &view;
         guard->unlock();
+        // Neither retirement nor interrupted shutdown may use the
+        // writer until a foreground publication has returned it.
+        const auto retire = [&]
+        {
+            guard->lock();
+            await_submission([&] { return !publishing; });
+            reader = nullptr;
+        };
         try
         {
             run();
         }
         catch (...)
         {
-            guard->lock();
-            reader = nullptr;
+            retire();
             throw;
         }
-        guard->lock();
-        reader = nullptr;
+        retire();
         live();
         if (finish)
         {

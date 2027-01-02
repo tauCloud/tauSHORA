@@ -115,7 +115,9 @@ struct item
 struct inspection
 {
     head selected;
-    // Indexed by leg, then A/B. Zero denotes a failed CRC or an absent leg.
+    // Indexed by leg and bank. Zero denotes an absent or torn bank.
+    // A compact bank is intact only if both records agree.
+    bool complete = true;
     std::array<std::array<std::uint64_t, 2>, 2> generations{};
 };
 
@@ -176,7 +178,10 @@ public:
     // Submit immutable body ranges ahead of the commit flush. Only
     // call when all records in the group have no native dependency.
     void stage_body();
-    anchor commit();
+    // With a held guard, permit append and durable() while the frozen
+    // group is on the device. The caller still serializes all other
+    // operations including staging, release and other commits.
+    anchor commit(std::mutex* guard = nullptr);
 
     // The caller certifies that the base through this committed point is
     // durable and that no reader still needs the released segments.
@@ -200,6 +205,7 @@ private:
     std::deque<std::pair<anchor, digest>> retained_;
     bool verify_writes_, failed_ = false;
 
-    void publish(head next);
+    void publish(head next, std::mutex* guard = nullptr);
+    void persist(const head& next, const std::vector<byte_buffer>& body);
 };
 } // namespace tau::shora::write_log

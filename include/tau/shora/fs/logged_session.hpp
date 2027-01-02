@@ -142,7 +142,9 @@ public:
     // Only published metadata and inline images can be observed meanwhile.
     void check_health() const;
     bool submitting() const;
-    void sync();
+    // A foreground caller holding the pipeline mutex can allow
+    // inline edits to continue during the log device writes.
+    void sync(bool foreground_sync = false);
 
     // A native barrier or a trial edit can release the append queue
     // before the turn ends. Return true if the caller waited for it.

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <thread>
 
 namespace tau::shora::write_log
@@ -106,8 +107,8 @@ std::array<std::shared_ptr<void>, 2> acquire(const binding& config, const device
 
 void check_transition(const binding& config, const head& older, const head& newer)
 {
-    bool append = older.floor == newer.floor && older.committed.lsn < newer.committed.lsn
-                  && older.committed.end < newer.committed.end
+    bool append = older.floor == newer.floor && older.floor_header == newer.floor_header
+                  && older.committed.lsn < newer.committed.lsn && older.committed.end < newer.committed.end
                   && newer.committed.end - older.committed.end <= max_group_bytes;
     bool release = older.committed == newer.committed && older.floor.lsn < newer.floor.lsn;
     require(
@@ -118,15 +119,71 @@ void check_transition(const binding& config, const head& older, const head& newe
     );
 }
 
-inspection recover(
-    const binding& config,
-    const devices& media,
-    std::optional<recovery_points> base,
-    const visitor& visit,
-    codec::frame_index* retained = nullptr
-)
+// During a compact update the destination can still contain g-1,
+// the other bank holds g and either new record can already name g+1.
+// A release overwrites both banks before any reuse, so even the
+// oldest of these heads still describes protected bytes.
+head elect_pairs(const binding& config, const devices& media, inspection& result, std::optional<anchor>& intermediate)
 {
-    inspection result;
+    std::map<std::uint64_t, head> history;
+    std::array<std::uint64_t, 2> latest{};
+    for (unsigned leg = 0; leg < config.legs; ++leg)
+    {
+        if (!media[leg])
+        {
+            continue;
+        }
+        for (unsigned bank : {0, 1})
+        {
+            auto block = codec::read_exact(*media[leg], bank * block_bytes, block_bytes);
+            std::array<std::uint64_t, 2> pair{};
+            for (unsigned copy : {0, 1})
+            {
+                if (auto h = codec::decode_head(config, block, leg, bank, copy))
+                {
+                    const auto g = h->generation;
+                    auto [it, added] = history.emplace(g, *h);
+                    require(added || it->second == *h, errc::corrupt, "conflicting log heads");
+                    latest[leg] = std::max(latest[leg], g);
+                    pair[copy] = g;
+                }
+            }
+            if (pair[0] == pair[1])
+            {
+                result.generations[leg][bank] = pair[0];
+            }
+        }
+        require(latest[leg], errc::corrupt, "no valid head on log leg");
+    }
+    require(history.size() <= 3, errc::corrupt, "too many log generations");
+    for (auto it = std::next(history.begin()); it != history.end(); ++it)
+    {
+        check_transition(config, std::prev(it)->second, it->second);
+    }
+    if (history.size() == 3)
+    {
+        const auto& middle = std::next(history.begin())->second;
+        require(middle.floor == history.begin()->second.floor, errc::corrupt, "unreleased log bank");
+        intermediate = middle.committed;
+    }
+    result.selected = history.rbegin()->second;
+    const auto g = result.selected.generation;
+    for (unsigned leg = 0; leg < config.legs; ++leg)
+    {
+        if (media[leg])
+        {
+            require(g - latest[leg] <= 1, errc::corrupt, "stale log leg");
+            const auto& banks = result.generations[leg];
+            const auto prior = banks[1 - g % 2];
+            result.complete &= banks[g % 2] == g && prior
+                               && (prior == g || (prior == g - 1 && history.at(prior).floor == result.selected.floor));
+        }
+    }
+    return history.begin()->second;
+}
+
+head elect_blocks(const binding& config, const devices& media, inspection& result)
+{
     auto& selected = result.selected;
     std::optional<head> older;
     for (std::uint32_t leg = 0; leg < config.legs; ++leg)
@@ -179,6 +236,32 @@ inspection recover(
         }
         require(all_a_new || all_b_old, errc::corrupt, "impossible torn log update");
     }
+    for (unsigned leg = 0; leg < config.legs; ++leg)
+    {
+        if (media[leg])
+        {
+            for (auto g : result.generations[leg])
+            {
+                result.complete &= g == selected.generation;
+            }
+        }
+    }
+    return older.value_or(selected);
+}
+
+inspection recover(
+    const binding& config,
+    const devices& media,
+    std::optional<recovery_points> base,
+    const visitor& visit,
+    codec::frame_index* retained = nullptr
+)
+{
+    inspection result;
+    auto& selected = result.selected;
+    std::optional<anchor> intermediate;
+    const auto start = config.alignment == sector_bytes ? elect_pairs(config, media, result, intermediate)
+                                                        : elect_blocks(config, media, result);
     auto points = base.value_or(recovery_points{selected.floor, selected.floor});
     require(
         selected.floor.lsn <= points.applied.lsn && points.applied.lsn <= points.required.lsn
@@ -195,15 +278,7 @@ inspection recover(
         if (media[leg])
         {
             auto* index = leg + 1 == config.legs ? retained : nullptr;
-            codec::scan(
-                config,
-                *media[leg],
-                older ? *older : selected,
-                selected,
-                points,
-                index ? visit : visitor{},
-                index
-            );
+            codec::scan(config, *media[leg], start, selected, points, index ? visit : visitor{}, index, intermediate);
         }
     }
     if (visit && !retained)
@@ -351,26 +426,51 @@ public:
 
 namespace
 {
+// A second cut must leave every valid source in place. In particular
+// the only new record can be in a bank whose other half tore. Repair
+// only changed sectors, newest bank first, before replacing the fallback.
+void repair_bank(storage_device& device, std::uint64_t offset, const byte_buffer& wanted)
+{
+    const auto actual = codec::read_exact(device, offset, block_bytes);
+    for (unsigned i = 0; i < block_bytes; i += sector_bytes)
+    {
+        const auto sector = std::span(wanted).subspan(i, sector_bytes);
+        if (!std::ranges::equal(sector, std::span(actual).subspan(i, sector_bytes)))
+        {
+            device.write_fua(offset + i, sector);
+        }
+    }
+}
+
 void install(
     const binding& config,
     mirror_io& io,
     const head& value,
     bool read_back,
-    const inspection* current = nullptr
+    const inspection* current = nullptr,
+    bool append = false
 )
 {
-    for (std::uint32_t copy = 0; copy < 2; ++copy)
+    const bool paired = config.alignment == sector_bytes;
+    for (unsigned phase = 0; phase < (paired && append ? 1U : 2U); ++phase)
     {
+        // Genesis still formats slots in ascending address order.
+        const unsigned copy = paired && value.generation > 1 ? phase ^ (value.generation & 1U) : phase;
         io.run(
             [&](storage_device& device, std::uint32_t leg)
             {
                 if (!current || current->generations[leg][copy] != value.generation)
                 {
                     auto bytes = codec::encode_head(config, value, leg, copy);
-                    // Format and repair the entire slot. In ordinary publication
-                    // only the final sector changes, including the full-slot CRC.
-                    const auto length = current || value.generation == 1 ? block_bytes : config.alignment;
-                    device.write_fua((copy + 1) * block_bytes - length, std::span(bytes).last(length));
+                    if (paired && current)
+                    {
+                        repair_bank(device, copy * block_bytes, bytes);
+                    }
+                    else
+                    {
+                        const auto length = paired && value.generation > 1 ? 2ULL * sector_bytes : block_bytes;
+                        device.write_fua((copy + 1) * block_bytes - length, std::span(bytes).last(length));
+                    }
                     if (read_back)
                     {
                         verify(device, copy * block_bytes, bytes);
@@ -438,7 +538,10 @@ writer::writer(
     // A previous process may have seen a failed FUA. Make the verified
     // image durable before relying on it during repair or segment reuse.
     io_->run([](storage_device& device, std::uint32_t) { device.flush(); });
-    install(config_, *io_, current.selected, true, &current);
+    if (!current.complete)
+    {
+        install(config_, *io_, current.selected, true, &current);
+    }
     head_ = current.selected;
     visible_ = head_.committed;
 }
@@ -476,23 +579,16 @@ void writer::stage_body()
     failed_ = false;
 }
 
-void writer::publish(head next)
+void writer::persist(const head& next, const std::vector<byte_buffer>& body)
 {
-    next.generation = checked_add(head_.generation, 1);
-    next.previous = codec::common_digest(config_, head_);
-    // Leave the latch set on every exception, including an ambiguous
-    // completion. Only a new verified assembly may issue another write.
-    failed_ = true;
     for (std::uint32_t leg = 0; leg < config_.legs; ++leg)
     {
         require(media_[leg]->identity() == config_.roster[leg].identity, errc::unavailable, "log device changed");
-        if (verify_writes_)
-        {
-            for (std::uint32_t copy = 0; copy < 2; ++copy)
-            {
-                verify(*media_[leg], copy * block_bytes, codec::encode_head(config_, head_, leg, copy));
-            }
-        }
+    }
+    if (verify_writes_)
+    {
+        const auto old = inspect(config_, media_);
+        require(old.complete && old.selected == head_, errc::io, "log heads changed");
     }
     if (next.committed != head_.committed)
     {
@@ -504,14 +600,14 @@ void writer::publish(head next)
                 auto position = head_.committed.end;
                 // A single range FUA covers the whole body, including a
                 // coalesced group. Never use it to order other ranges.
-                if (!verify_writes_ && pending_.size() == 1 && pending_.front().size() <= member_transfer)
+                if (!verify_writes_ && body.size() == 1 && body.front().size() <= member_transfer)
                 {
-                    device.write_fua(codec::physical(config_, position), pending_.front());
+                    device.write_fua(codec::physical(config_, position), body.front());
                     return;
                 }
                 // The flush covers the staged prefix on this same leg.
                 position += staged_bytes_;
-                for (const auto& bytes : std::span(pending_).subspan(staged_))
+                for (const auto& bytes : std::span(body).subspan(staged_))
                 {
                     device.write_range(codec::physical(config_, position), bytes);
                     position += bytes.size();
@@ -520,7 +616,7 @@ void writer::publish(head next)
                 if (verify_writes_)
                 {
                     position = head_.committed.end;
-                    for (const auto& bytes : pending_)
+                    for (const auto& bytes : body)
                     {
                         verify(device, codec::physical(config_, position), bytes);
                         position += bytes.size();
@@ -529,24 +625,56 @@ void writer::publish(head next)
             }
         );
     }
-    install(config_, *io_, next, verify_writes_);
+    install(config_, *io_, next, verify_writes_, nullptr, next.committed != head_.committed);
+}
+
+void writer::publish(head next, std::mutex* guard)
+{
+    next.generation = checked_add(head_.generation, 1);
+    next.previous = codec::common_digest(config_, head_);
+    // Append sees the old D and F throughout. In particular its size
+    // limit charges both groups until publication actually finishes.
+    std::vector<byte_buffer> body;
     if (next.committed != head_.committed)
     {
-        pending_.clear();
+        body.swap(pending_);
+    }
+    if (guard)
+    {
+        guard->unlock();
+    }
+    try
+    {
+        persist(next, body);
+    }
+    catch (...)
+    {
+        if (guard)
+        {
+            guard->lock();
+        }
+        failed_ = true;
+        throw;
+    }
+    if (guard)
+    {
+        guard->lock();
+    }
+    if (!body.empty())
+    {
         staged_ = staged_bytes_ = 0;
     }
     head_ = next;
-    failed_ = false;
 }
 
-anchor writer::commit()
+anchor writer::commit(std::mutex* guard)
 {
     require(!failed_, errc::io, "log writer fenced");
     if (!pending_.empty())
     {
         auto next = head_;
         next.committed = visible_;
-        publish(next);
+        publish(next, guard);
     }
     return head_.committed;
 }
