@@ -1003,6 +1003,13 @@ void logged_session::check_health() const
     state_->check_health();
 }
 
+bool logged_session::short_sync() const
+{
+    const auto& s = *state_;
+    return s.writer && !s.pending_pages && !s.flushing && s.queued.requests.empty()
+           && s.writer->reserved_end() - s.writer->durable().committed.end <= 64_KiB;
+}
+
 bool logged_session::submitting() const
 {
     return state_->submitting;

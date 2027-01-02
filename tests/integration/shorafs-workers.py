@@ -116,6 +116,42 @@ def checks(binary, receivers):
             driver["compare"](send, driver["opened"](send), expected)
         print("PASS 16 WRITEs during a held commit, one further cut, restart after reply", flush=True)
 
+        # A run of fast commits can keep reception on their thread. One
+        # held commit must end that, so that reads pass the next one.
+        parent, child = socket.socketpair()
+        parent.settimeout(15)
+        fast = expected
+        with parent, child, mount(*workers, packets=packets, crash=True, barrier=(link, child)) as send:
+            file = driver["opened"](send, flags=FLAGS)
+            ino, fh = file
+
+            def release():
+                os.write(parent.fileno(), b"R")
+                require(parent.recv(1) == b"B", "missing head")
+                link.unlink()
+                os.write(parent.fileno(), b"R")
+
+            for n in range(64):
+                fast = bytes([n + 1]) * PAGE
+                driver["write"](send, file, 0, fast, flags=FLAGS)
+                send(20, ino, pack("QII", fh, 1, 0))
+            for n in range(2):
+                fast = bytes([n + 101]) * PAGE
+                link.symlink_to(leg)
+                driver["write"](send, file, 0, fast, flags=FLAGS)
+                sync = send(20, ino, pack("QII", fh, 1, 0), wait=False)
+                require(parent.recv(1) == b"B", "missing body")
+                if n:
+                    require(driver["read"](send, file, 0, PAGE) == fast, "held commit stopped a read")
+                else:
+                    time.sleep(0.01)  # far above the limit of a fast commit
+                release()
+                require(send.receive() == pack("IiQ", 16, 0, sync), "wrong sync reply")
+        expected = fast
+        with mount("--read-only") as send:
+            driver["compare"](send, driver["opened"](send), expected)
+        print("PASS reads during a held commit after a run of fast ones", flush=True)
+
         # Let the first body reach media, then fail its publication
         # while a second group is visible. Fail every waiter and fence.
         parent, child = socket.socketpair()

@@ -16,6 +16,9 @@ namespace tau::shora::cli
 // users and the libfuse loops have no receiver to pass.
 inline thread_local void (*pass_receiver)() = nullptr;
 
+// True if no other packet waits for the thread that owns reception.
+inline thread_local bool (*receiver_quiet)() = nullptr;
+
 inline void yield_receiver()
 {
     if (pass_receiver)

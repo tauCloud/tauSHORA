@@ -18,6 +18,13 @@ takes over. Buffers stay with their callbacks. After three consecutive
 waits of at most 50 µs between small packets, the sole receiver polls
 for twice the smoothed gap plus 2 µs, capped at 50 µs. One longer wait,
 a different packet or a handoff resets it. Polling holds no guard.
+
+A sync passes reception on before its commit. That costs two context
+switches, more than a small commit to a fast log. If the last eight
+commits took less than 100 µs each, at most 64 KiB is pending and no
+other packet is readable, the receiver commits without a handoff and
+keeps the guard. One slower commit restores the handoff, so a stuck
+log delays other requests for a single commit at most.
 The guard covers edits and the switch to the new durable prefix. A
 foreground FSYNC can release it for log I/O. The installer and native
 barriers can still stall the queue.

@@ -2,8 +2,11 @@
 
 #include <tau/shora/fs/logged_session.hpp>
 #include "fair_requests.hpp"
+#include "log_loop.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -25,6 +28,7 @@ class log_group
     // never during a callback or a wait for the installer. The installer
     // crosses it *without* the guard at retirement slice boundaries.
     std::mutex handoff_;
+    unsigned fast_ = 0;
 
     struct admission
     {
@@ -46,6 +50,19 @@ class log_group
             return lock;
         }
     };
+
+    // Passing reception costs two context switches, more than a small
+    // commit to a fast log. Keep the turn if nobody else waits for it.
+    // Overlap with a larger group or the next packet, and for eight
+    // commits after a slow one. A stuck log must not hold up reads.
+    void commit(logged_session& session, bool foreground)
+    {
+        using clock = std::chrono::steady_clock;
+        const bool keep = pass_receiver && fast_ == 8 && session.short_sync() && receiver_quiet();
+        const auto start = clock::now();
+        session.sync(foreground && !keep);
+        fast_ = clock::now() - start < std::chrono::microseconds{100} ? std::min(8U, fast_ + 1) : 0;
+    }
 
 public:
     std::unique_lock<std::mutex> enter(std::mutex& mutex)
@@ -106,7 +123,7 @@ public:
         const bool foreground = pass_receiver != nullptr;
         if (!through_ && !queued())
         {
-            session.sync(foreground);
+            commit(session, foreground);
             return;
         }
         const auto cut = session.stats();
@@ -130,7 +147,7 @@ public:
         }
         if (session.stats().committed < cut.visible)
         {
-            session.sync(foreground);
+            commit(session, foreground);
         }
     }
 };

@@ -286,6 +286,12 @@ class receivers
         next->turn.notify_one();
     }
 
+    static bool quiet()
+    {
+        const auto& pool = current->pool;
+        return !pool.count_ && !pool.following_.mem && !(pool.queue_ && pool.queue_->ready()) && pool.ready(0) == 0;
+    }
+
     void sync_one()
     {
         // Only this packet belongs to the callback. Publish the remaining
@@ -412,6 +418,7 @@ class receivers
         receive_gap gaps;
         bool small = false;
         pass_receiver = pass;
+        receiver_quiet = quiet;
         while (self.active && !fuse_session_exited(session_))
         {
             if (count_ && budget_)
@@ -458,7 +465,8 @@ class receivers
                 const auto op = (buf.flags & FUSE_BUF_IS_FD) ? 0 : in->opcode;
                 small = (op == FUSE_WRITE && buf.size == sizeof(fuse_in_header) + sizeof(fuse_write_in) + 4096)
                         || (op == FUSE_READ && buf.size == sizeof(fuse_in_header) + sizeof(fuse_read_in)
-                            && reinterpret_cast<const fuse_read_in*>(in + 1)->size == 4096);
+                            && reinterpret_cast<const fuse_read_in*>(in + 1)->size == 4096)
+                        || op == FUSE_FSYNC;
                 if (!small)
                 {
                     gaps = {};

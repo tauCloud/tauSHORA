@@ -150,6 +150,9 @@ public:
     // A foreground caller holding the pipeline mutex can allow
     // inline edits to continue during the log device writes.
     void sync(bool foreground_sync = false);
+    // The next sync writes at most 64 KiB to the log and waits for no
+    // native barrier, submission or other commit.
+    bool short_sync() const;
 
     // A native barrier or a trial edit can release the append queue
     // before the turn ends. Return true if the caller waited for it.
