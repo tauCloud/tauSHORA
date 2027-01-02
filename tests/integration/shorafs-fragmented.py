@@ -81,7 +81,9 @@ def requests(job, size, rewritten):
 
 def trial(binary, members, point, logs, data, dispatch, job, rewritten, control=False):
     work = list(requests(job, len(data) // MIB, rewritten))
-    options = [*logs, *FLAGS, "--drain-log"]
+    options = [*logs, *FLAGS]
+    if logs:
+        options.append("--drain-log")
     if control:
         options[options.index("--parallel-reads")] = "--no-parallel-reads"
     trace = bytearray()
@@ -213,7 +215,7 @@ def exercise(args, root):
     writes = ((at, data[at:at + MIB]) for at in range(0, len(data), MIB))
     reads.seed_files(binary, members, point, args.dispatch, [("base", writes)], [*logs, "--drain-log"])
     previous = 0
-    for percent in (0, 5, 35, 70):
+    for percent in ((35,) if args.offline else (0, 5, 35, 70)):
         end = len(order) * percent // 100
         if end:
             positions = order[previous:end]
@@ -221,6 +223,20 @@ def exercise(args, root):
                 data[at:at + PAGE] = pack("Q", ~at & ((1 << 64) - 1)) * (PAGE // 8)
             rewrite(binary, members, point, logs, data, positions, args.dispatch)
         previous = end
+        if args.offline:
+            cli = binary / "shora"
+            call(binary / "shorafs", "check", "files", *logs, *members)
+            call(cli, "fs", "log-detach", "files", "--profile", "--single", logs[1], *members)
+            report = json.loads(subprocess.check_output([cli, "fs", "fsck", "files", *members], timeout=240))
+            require(report["clean"] and report["data_bytes"] == len(data) and report["extents"] > 1, report)
+            trial(binary, members, point, [], data, args.dispatch, "one", [])
+            fresh = root / "fresh"
+            call(cli, "fs", "log-create", fresh, 4 << 30)
+            call(cli, "fs", "log-bind", "files", "--log-block", 512, "--single", fresh, *members)
+            call(cli, "fs", "log-detach", "files", "--single", fresh, *members)
+            call(binary / "shorafs", "check", "files", *members)
+            print(f"PASS detach, fsck, readback and rebind, {report['extents']} extents", flush=True)
+            return
         if percent == 35 and args.dispatch:
             unmount_during_scan(binary, members, logs, data)
         jobs = ["one", "two", "random", "points", "writes", "writes-end"] if percent == 35 else ["one"]
@@ -259,6 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--control", action="store_true", help="also run writes with --no-parallel-reads")
     parser.add_argument("--before", type=Path, help="original release binaries")
     parser.add_argument("--mib", type=int, default=256, choices=(128, 256, 512, 1024))
+    parser.add_argument("--offline", action="store_true", help="detach and check the 35% rewrite fixture")
     parser.add_argument("--dispatch", action="store_true", help="use libfuse packets instead of a mount")
     with tempfile.TemporaryDirectory(prefix="fragmented-") as tmp:
         exercise(parser.parse_args(), Path(tmp))

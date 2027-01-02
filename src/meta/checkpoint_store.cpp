@@ -1476,8 +1476,124 @@ byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t
 }
 
 // The two native map slots alternate. CoW can also leave small holes
-// between index pages. Bound the total transfer to twice the requested
-// pages, and never interpret any bytes from a gap.
+// between index pages. Spend the gap allowance on the shortest seeks
+// first. No gap over 128 KiB and at most four times the requested bytes
+// per sorted group, including gaps. Never interpret bytes from a hole.
+namespace
+{
+std::size_t merge_distance(const checkpoint_store& store, std::uint64_t base, std::span<const std::uint32_t> slots)
+{
+    constexpr auto page_size = checkpoint_store::page_size;
+    const auto capacity = store.auxiliary_size();
+    require(
+        !slots.empty() && base <= capacity && slots.back() < (capacity - base) / page_size,
+        errc::bounds,
+        "auxiliary page out of bounds"
+    );
+    std::array<std::size_t, 2 + 128_KiB / page_size> counts{};
+    for (std::size_t i = 1; i < slots.size(); ++i)
+    {
+        const auto distance = slots[i] - slots[i - 1];
+        if (distance < counts.size())
+        {
+            ++counts[distance];
+        }
+    }
+    std::size_t extra = 0;
+    for (std::size_t distance = 2; distance < counts.size(); ++distance)
+    {
+        extra += counts[distance] * (distance - 1);
+        if (extra > slots.size() * 3)
+        {
+            return distance - 1;
+        }
+    }
+    return counts.size() - 1;
+}
+
+std::size_t run_end(std::span<const std::uint32_t> slots, std::size_t start, std::size_t limit, std::size_t distance)
+{
+    auto end = start + 1;
+    while (end < slots.size() && slots[end] - slots[start] < limit && slots[end] - slots[end - 1] <= distance)
+    {
+        ++end;
+    }
+    return end;
+}
+} // namespace
+
+// Read every copy from media, in parallel across the roster. Keep
+// one run in memory. An unreadable gap is not a damaged index page.
+void checkpoint_store::read_replicas(
+    std::uint64_t base,
+    std::span<const std::uint32_t> slots,
+    const std::function<bool(std::size_t, replicas)>& visit
+)
+{
+    const auto devices = current_devices();
+    const auto limit = std::min(member_transfer, 8_MiB / devices.size()) / page_size;
+    const auto distance = merge_distance(*this, base, slots);
+    auto& engine = io();
+    for (std::size_t start = 0; start < slots.size();)
+    {
+        install_.check();
+        const auto end = run_end(slots, start, limit, distance);
+        const auto length = (slots[end - 1] - slots[start] + 1) * page_size;
+        const auto offset = media_size + base + slots[start] * page_size;
+        std::vector<io::buffer> runs(devices.size());
+        io::batch batch(engine);
+        for (std::size_t m = 0; m < devices.size(); ++m)
+        {
+            if (devices[m])
+            {
+                runs[m] = io::buffer(length);
+                batch.add_read(engine.queue_for(devices[m]), offset, runs[m].span());
+            }
+        }
+        batch.run_each();
+        std::vector<replicas::value_type> copies(devices.size(), fail(errc::unavailable, "missing replica"));
+        std::vector<byte_buffer> retries(devices.size());
+        for (auto j = start; j < end; ++j)
+        {
+            const auto at = (slots[j] - slots[start]) * page_size;
+            std::size_t request = 0;
+            for (std::uint32_t m = 0; m < devices.size(); ++m)
+            {
+                if (!devices[m])
+                {
+                    continue;
+                }
+                const auto& outcome = batch.result(request++);
+                if (outcome)
+                {
+                    copies[m] = std::span<const std::uint8_t>(runs[m].span().subspan(at, page_size));
+                }
+                else if (length == page_size)
+                {
+                    copies[m] = fail(outcome.code(), outcome.message());
+                }
+                else
+                {
+                    try
+                    {
+                        retries[m] = read_auxiliary(m, base + slots[j] * page_size, page_size);
+                        copies[m] = std::span<const std::uint8_t>(retries[m]);
+                    }
+                    catch (const error& e)
+                    {
+                        copies[m] = fail(e.code, "failed replica read");
+                    }
+                }
+            }
+            if (!visit(j, copies))
+            {
+                return;
+            }
+        }
+        start = end;
+    }
+}
+
 std::size_t checkpoint_store::read_pages(
     std::uint64_t base,
     std::span<const std::uint32_t> slots,
@@ -1494,12 +1610,6 @@ std::size_t checkpoint_store::read_pages(
         }
     }
     require(!present.empty(), errc::unavailable, "no metadata replicas available");
-    const auto capacity = auxiliary_size();
-    require(
-        !slots.empty() && base <= capacity && slots.back() < (capacity - base) / page_size,
-        errc::bounds,
-        "auxiliary page out of bounds"
-    );
 
     struct run
     {
@@ -1509,6 +1619,7 @@ std::size_t checkpoint_store::read_pages(
     };
 
     auto& engine = io();
+    const auto distance = merge_distance(*this, base, slots);
     std::size_t next = 0;
     std::size_t turn = 0;
     std::size_t pages = 0;
@@ -1522,12 +1633,7 @@ std::size_t checkpoint_store::read_pages(
         {
             const auto start = next;
             const auto first = slots[start];
-            auto end = start + 1;
-            while (end < slots.size()
-                   && slots[end] - first < std::min<std::size_t>(2 * (end - start + 1), 1_MiB / page_size))
-            {
-                ++end;
-            }
+            const auto end = run_end(slots, start, 1_MiB / page_size, distance);
             const auto length = slots[end - 1] - first + 1;
             if (length > remaining)
             {
@@ -1544,7 +1650,7 @@ std::size_t checkpoint_store::read_pages(
             {
                 const auto& part = runs[i];
                 const auto bytes = batch.result(i) ? part.bytes.span() : std::span<const std::uint8_t>{};
-                pages += bytes.size() / page_size;
+                pages += bytes.empty() ? 0 : part.end - part.first;
                 for (auto j = part.first; j < part.end; ++j)
                 {
                     const auto offset = (slots[j] - slots[part.first]) * page_size;

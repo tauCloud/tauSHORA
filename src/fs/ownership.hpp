@@ -44,10 +44,21 @@ struct shora_fs::tree_claims
     // can overlap even though their ownership is disjoint.
     struct interval
     {
-        std::uint64_t lba;
-        std::uint32_t bytes, before, after;
+        std::uint64_t lba = 0;
+        std::uint32_t bytes = 0, before = 0, after = 0;
+        std::uint32_t slot = none, physical = 0, proof = none;
     };
 
+    // fsck needs the original links to repair intermediate checkpoints.
+    // Most fragmented extents have only a final CRC.
+    struct proof_chain
+    {
+        extent run;
+        std::vector<std::uint32_t> cuts, slots;
+    };
+
+    static constexpr std::size_t max_intervals = 1U << 22;
+    std::vector<proof_chain> proofs{};
     std::vector<interval> pending{};
     void verify(const shora_fs& fs);
 };

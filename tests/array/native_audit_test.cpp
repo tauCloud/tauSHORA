@@ -15,6 +15,140 @@ native_media_audit inspect(v9_rig& rig, bool repair = false)
     return stripe_array::audit_media(checkpoint_store::assemble(rig.metadata.devices, repair), rig.devices, repair);
 }
 
+void batched_replicas()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 9, 32_MiB, geometry);
+    {
+        auto array = rig.create(6, 4096);
+        array->create_volume("v", 6);
+        {
+            auto lease = array->acquire_volume("v");
+            array->create_index("v", "map", 8192, 512, lease);
+            std::vector<paged_index::index_change> changes;
+            changes.reserve(128);
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                changes.push_back({i * 64ULL, paged_index::index_payload{}});
+            }
+            array->index_apply("v", "map", changes, {}, lease);
+        }
+        array->checkpoint();
+        array->close();
+    }
+    rig.restart();
+    auto warm = rig.open(false);
+    std::array<std::uint64_t, 4> start{};
+    std::array<std::size_t, 4> length{};
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        rig.metadata.simulated[m]->before_read = [&, m](auto at, auto n)
+        {
+            if (n >= 32 * 4_KiB && n > length[m])
+            {
+                const auto raw = rig.metadata.media[m]->read(at, 4_KiB);
+                const std::string_view page(reinterpret_cast<const char*>(raw.data()), raw.size());
+                if (page.find("tauSHORA-index-page") != std::string_view::npos)
+                {
+                    start[m] = at;
+                    length[m] = n;
+                }
+            }
+        };
+    }
+    check(warm->scrub_media().clean(), "warm scrub reads every index replica");
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        rig.metadata.simulated[m]->before_read = {};
+        check(length[m] && start[m] == start[0] && length[m] == length[0], "coalesced leaf run on every member");
+    }
+    const auto first = start[0];
+    const auto middle = first + length[0] / 8_KiB * 4_KiB;
+    const auto last = first + length[0] - 4_KiB;
+    bool failed_run = false;
+    bool retried = false;
+    rig.metadata.simulated[2]->before_read = [&](auto at, auto n)
+    {
+        if (at <= middle && middle < at + n)
+        {
+            failed_run |= n > 4_KiB;
+            retried |= n == 4_KiB;
+            throw error(errc::io, "unreadable sector");
+        }
+    };
+    const auto io = warm->scrub_media();
+    check(
+        failed_run && retried && io.complete && io.errors == 1 && io.findings[0].object == middle - aux
+            && io.findings[0].member == 2 && io.findings[0].repairable,
+        "isolate a failed transfer to a single replica"
+    );
+    rig.metadata.simulated[2]->before_read = [&](auto at, auto n)
+    {
+        if (at == first && n > 4_KiB)
+        {
+            throw error(errc::io, "only the combined request failed");
+        }
+    };
+    check(warm->scrub_media().clean(), "successful page retries clear a failed run");
+    rig.metadata.simulated[2]->before_read = {};
+    const std::array offsets{first, middle, last};
+    for (unsigned i = 0; i < offsets.size(); ++i)
+    {
+        rig.metadata.media[i]->corrupt(offsets[i] + 176);
+    }
+    const auto bad = warm->scrub_media();
+    check(bad.complete && bad.errors == 3 && !bad.unrepairable, "detect damage through a warm cache");
+    for (unsigned i = 0; i < offsets.size(); ++i)
+    {
+        const auto& f = bad.findings.at(i);
+        check(
+            f.kind == damage_kind::index_page && f.object == offsets[i] - aux && f.member == i,
+            "run endpoints and interior"
+        );
+    }
+    warm.reset();
+    rig.restart();
+    std::array<bool, 4> batched{};
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        rig.metadata.simulated[m]->before_read = [&, m](auto at, auto n)
+        { batched[m] |= at == first && n == length[m]; };
+    }
+    check(
+        inspect(rig).replica_errors == 3 && std::ranges::all_of(batched, [](bool b) { return b; }),
+        "cold native audit batches all copies"
+    );
+    rig.restart();
+    const auto fixed = inspect(rig, true);
+    check(fixed.clean() && fixed.verified && fixed.repaired_replicas == 3, "repair only the damaged pages");
+    rig.restart();
+
+    // The frame includes its own CRC, so two different well-formed
+    // leaves of the same length can pass the parent's full-page CRC.
+    auto& media = *rig.metadata.media[1];
+    const auto original = media.read(middle, 4_KiB);
+    auto payload = unframe(original);
+    payload.at(payload.size() - 64UL * 32) ^= 1;
+    auto changed = frame(payload);
+    changed.resize(4_KiB);
+    check(crc32c(changed) == crc32c(original), "conflicting leaf passes the parent CRC");
+    media.overwrite(middle, changed);
+    const auto conflict = rig.open(false)->scrub_media();
+    check(conflict.unrepairable && conflict.findings[0].object == middle - aux, "report conflicting valid leaves");
+    try
+    {
+        inspect(rig, true);
+        check(false, "must refuse repair of conflicting leaves");
+    }
+    catch (const error& e)
+    {
+        check(e.code == errc::corrupt, "conflicting replicas are corruption");
+    }
+    check(
+        media.read(middle, 4_KiB) == changed && rig.metadata.media[0]->read(middle, 4_KiB) == original,
+        "keep both conflicting replicas"
+    );
+}
+
 struct sample
 {
     v9_rig rig;
@@ -86,6 +220,31 @@ struct sample
         opened->scrub();
     }
 };
+
+void unreadable_shard()
+{
+    sample s;
+    bool failed_run = false;
+    bool retried = false;
+    const auto second = s.physical + 4_KiB;
+    s.rig.simulated[1]->data.before_read = [&](auto at, auto n)
+    {
+        if (at <= second && second < at + n)
+        {
+            failed_run |= n > 4_KiB;
+            retried |= n == 4_KiB;
+            throw error(errc::io, "unreadable second stripe");
+        }
+    };
+    const auto report = s.rig.open(false)->scrub_media();
+    check(
+        failed_run && retried && report.complete && report.errors == 1 && report.findings[0].repairable
+            && report.findings[0].stripe == 1 && report.findings[0].member == 1,
+        "isolate unreadable shard in a run"
+    );
+    const auto audit = inspect(s.rig);
+    check(audit.shard_errors == 1 && !audit.uncorrectable, "native audit isolates the same unreadable shard");
+}
 
 void data_repair()
 {
@@ -826,6 +985,8 @@ void native_scrub_tests()
 
 void native_audit_tests()
 {
+    batched_replicas();
+    unreadable_shard();
     data_repair();
     replicas();
     pointers();

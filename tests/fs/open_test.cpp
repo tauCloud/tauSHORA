@@ -451,6 +451,48 @@ void demand_reads(unsigned format)
     }
 }
 
+// fsck reads across the dead blocks between two live extents. Losing
+// both copies of a dead block must not condemn the live neighbours.
+void dead_gap()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 1024, 1024, 0, 0});
+    const byte_buffer dead(64_KiB, 94);
+    {
+        auto a = rig.create(8, page);
+        a->create_volume("v", 8);
+        shora_fs fs(*a, "v", mode::format, 384, 3);
+        const auto ino = fs.create("file").ino;
+        byte_buffer data(512_KiB, 37);
+        std::ranges::copy(dead, data.begin() + 192_KiB);
+        fs.write(ino, 0, data);
+        fs.sync();
+        fs.write(ino, 192_KiB, byte_buffer(64_KiB, 11));
+        fs.sync();
+        a->checkpoint();
+        check(fs.extent_count(ino) == 3, "overwrite did not split the extent");
+    }
+    std::vector<std::pair<std::size_t, std::uint64_t>> copies;
+    for (std::size_t i = 0; i < rig.media.size(); ++i)
+    {
+        for (const auto& [slot, bytes] : rig.media[i]->pages)
+        {
+            if (std::ranges::equal(*bytes, std::span(dead).first(page)))
+            {
+                copies.emplace_back(i, slot * page);
+            }
+        }
+    }
+    check(copies.size() == 32, "missing copies of the dead blocks");
+    for (const auto& [i, offset] : copies)
+    {
+        rig.media[i]->corrupt(offset);
+    }
+    rig.restart();
+    auto a = rig.open(false);
+    const auto report = shora_fs::fsck(*a, "v");
+    check(report.clean() && report.extents == 3 && report.data_bytes == 512_KiB, "dead block condemned live data");
+}
+
 } // namespace
 
 void shorafs_open_tests()
@@ -493,7 +535,29 @@ void shorafs_open_tests()
     rig.restart();
     if (count == 16384)
     {
+        counts offline;
+        offline.arena = arena;
+        trace(rig, offline);
+        {
+            auto array = rig.open(false);
+            offline.runs.fill(0);
+            offline.index_peak = 0;
+            check(array->scrub_media().clean(), "fragmented replica and shard scrub");
+            check(
+                offline.index_peak > 1 && std::ranges::all_of(offline.runs, [](auto n) { return n; }),
+                "replica scrub did not overlap member runs"
+            );
+            const auto report = shora_fs::fsck(*array, "v");
+            check(report.clean() && report.extents == count && report.data_bytes == allocated, "incomplete fsck scan");
+            check(
+                offline.print("scrub and fsck", rig) < count / 10 && data_reads(rig) < count / 10,
+                "fragmented fsck returned to per-page I/O"
+            );
+            check(!rig.metadata.scheduler->events, "offline verification wrote media");
+        }
+        rig.restart();
         late_damage(rig, arena);
+        dead_gap();
         replay(rig);
         for (unsigned format : {2U, 3U, 4U})
         {

@@ -409,11 +409,15 @@ struct shora_fs::extent_tree
         }
     }
 
-    void audit(const extent& run, const states& cuts, std::span<const std::uint32_t> slots) const
+    void audit(
+        const extent& run,
+        const states& cuts,
+        std::span<const std::uint32_t> slots,
+        std::span<const std::uint8_t> data
+    ) const
     {
         auto& scan = *fs.scan_;
         scan.slot = run.slot;
-        auto data = fs.read_tree_blocks(run.proof_lba(fs.sectors_), run.proof_bytes());
         states actual{0};
         extend(actual, run, run.proof_start(), data);
         // Never bless a new whole-extent CRC. Only the intermediate cuts
@@ -1017,32 +1021,81 @@ std::uint64_t shora_fs::tree_bytes(const inode& item, std::uint64_t end, const s
 void shora_fs::tree_claims::verify(const shora_fs& fs)
 {
     const auto sector = fs.array_.block_size();
+    const auto check = [&](const interval& part, std::span<const std::uint8_t> data)
+    {
+        if (part.proof != none)
+        {
+            const auto& chain = proofs[part.proof];
+            extent_tree{fs, fs.scan_->ino}.audit(chain.run, chain.cuts, chain.slots, data);
+            return;
+        }
+        if (fs.scan_)
+        {
+            fs.scan_->slot = part.slot;
+        }
+        require(extend_crc32c(part.before, data) == part.after, errc::corrupt, "bad tree extent checksum");
+        if (fs.scan_)
+        {
+            ++fs.scan_->report.extents;
+            fs.scan_->report.data_bytes += part.physical;
+        }
+    };
     std::ranges::sort(pending, {}, &interval::lba);
     for (std::size_t i = 0; i < pending.size();)
     {
         const auto first = i;
         const auto start = pending[i].lba;
         auto end = start + pending[i++].bytes / sector;
+        std::uint64_t gaps = 0;
         while (i < pending.size() && pending[i].lba / fs.zone_length_ == start / fs.zone_length_)
         {
             const auto& next = pending[i];
             const auto stop = std::max(end, next.lba + next.bytes / sector);
-            if (next.lba > end || stop - start > run_bytes / sector)
+            const auto gap = next.lba > end ? next.lba - end : 0;
+            if (gap > region_size / sector || stop - start > run_bytes / sector || (gaps + gap) * 5 > stop - start)
             {
                 break;
             }
+            gaps += gap;
             end = stop;
             ++i;
         }
-        const auto bytes = fs.read_tree_blocks(start, (end - start) * sector);
+        byte_buffer bytes;
+        try
+        {
+            if (fs.scan_)
+            {
+                fs.scan_->slot = pending[first].slot;
+            }
+            bytes = fs.read_tree_blocks(start, (end - start) * sector);
+        }
+        catch (const error& e)
+        {
+            // An unreadable gap must not condemn either neighbour.
+            // Retry just the original requests to locate the bad slot.
+            if (first + 1 == i || (e.code != errc::io && e.code != errc::unavailable && e.code != errc::corrupt))
+            {
+                throw;
+            }
+            for (auto j = first; j < i; ++j)
+            {
+                const auto& part = pending[j];
+                if (fs.scan_)
+                {
+                    fs.scan_->slot = part.slot;
+                }
+                check(part, fs.read_tree_blocks(part.lba, part.bytes));
+            }
+            continue;
+        }
         for (auto j = first; j < i; ++j)
         {
             const auto& part = pending[j];
-            const auto data = std::span(bytes).subspan((part.lba - start) * sector, part.bytes);
-            require(extend_crc32c(part.before, data) == part.after, errc::corrupt, "bad tree extent checksum");
+            check(part, std::span(bytes).subspan((part.lba - start) * sector, part.bytes));
         }
     }
     pending.clear();
+    proofs.clear();
 }
 
 void shora_fs::load_tree(
@@ -1108,9 +1161,34 @@ void shora_fs::load_tree(
                 ++scan_->report.extents;
                 scan_->report.data_bytes += run.physical();
             }
+            else if (version_ == 3)
+            {
+                // Keep the entire proof span together. Only a verified
+                // whole-run CRC can authorize a change to a checkpoint.
+                auto& part = claims.pending.emplace_back(
+                    tree_claims::interval{
+                        run.proof_lba(sectors_),
+                        static_cast<std::uint32_t>(run.proof_bytes()),
+                        0,
+                        run.crc,
+                        run.slot,
+                        static_cast<std::uint32_t>(run.physical())
+                    }
+                );
+                if (!slots.empty())
+                {
+                    part.proof = static_cast<std::uint32_t>(claims.proofs.size());
+                    claims.proofs.push_back({run, std::move(cuts), std::move(slots)});
+                }
+                if (claims.pending.size() == tree_claims::max_intervals || claims.proofs.size() == 16384)
+                {
+                    claims.verify(*this);
+                }
+            }
             else
             {
-                tree.audit(run, cuts, slots);
+                scan_->slot = run.slot;
+                tree.audit(run, cuts, slots, read_tree_blocks(run.proof_lba(sectors_), run.proof_bytes()));
             }
         }
         else if (check_data || extent_tree::has_proofs(run))
@@ -1126,7 +1204,7 @@ void shora_fs::load_tree(
                                           : extent_tree::boundary(run, i) - extent_tree::boundary(run, i - 1);
                     claims.pending.push_back({lba, static_cast<std::uint32_t>(size), cuts[i - 1], cuts[i]});
                     lba += size / array_.block_size();
-                    if (claims.pending.size() == 262144)
+                    if (claims.pending.size() == tree_claims::max_intervals)
                     {
                         claims.verify(*this);
                     }
@@ -1154,6 +1232,11 @@ void shora_fs::load_tree(
         return height;
     };
     load(load, slot, 0);
+    if (scan_ && !claims.pending.empty())
+    {
+        // Keep the diagnostic inode current through the last read.
+        claims.verify(*this);
+    }
     item.tree_root = slot;
 }
 

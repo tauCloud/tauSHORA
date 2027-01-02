@@ -406,7 +406,8 @@ private:
         std::uint8_t level,
         std::uint64_t prefix,
         bool strict,
-        scrub_report* report = nullptr
+        scrub_report* report = nullptr,
+        checkpoint_store::replicas copies = {}
     ) const;
     // A reference is valid under mutex_ only until the next cache access.
     // A recursive operation must take a copy before visiting its child.
@@ -477,11 +478,14 @@ private:
     std::weak_ptr<const open_scan> opening_;
     std::shared_ptr<const open_scan> begin_scan(std::size_t limit);
     std::uint64_t read_level(std::span<page_visit> level, std::vector<std::uint64_t>& seen, open_scan* scan) const;
-    std::uint64_t visit_page(
+    using page_check = std::function<index_node(const page_visit&, checkpoint_store::replicas)>;
+    std::uint64_t visit_pages(
         std::vector<page_visit>& pending,
-        bool strict,
         std::vector<std::uint64_t>& seen,
-        scrub_report* report = nullptr
+        std::size_t budget,
+        scrub_report* report = nullptr,
+        page_visit* damaged = nullptr,
+        const page_check& audit = {}
     ) const;
     std::uint64_t walk(bool strict, std::vector<std::uint64_t>& seen) const;
 

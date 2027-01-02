@@ -533,7 +533,8 @@ paged_index::index_node paged_index::read_node(
     std::uint8_t level,
     std::uint64_t prefix,
     bool strict,
-    scrub_report* report
+    scrub_report* report,
+    checkpoint_store::replicas copies
 ) const
 {
     std::optional<index_node> node;
@@ -551,14 +552,22 @@ paged_index::index_node paged_index::read_node(
         try
         {
             ++reads_;
-            auto bytes = store_.read_auxiliary(member, offset, page_size);
+            byte_buffer raw;
+            if (copies.empty())
+            {
+                raw = store_.read_auxiliary(member, offset, page_size);
+            }
+            const auto bytes = copies.empty() ? std::span<const std::uint8_t>(raw) : value_or_throw(copies[member]);
             auto candidate = decode(bytes, r, level, prefix);
             if (!node)
             {
                 node = candidate;
-                verified = std::move(bytes);
+                if (strict)
+                {
+                    verified.assign(bytes.begin(), bytes.end());
+                }
             }
-            else if (verified != bytes)
+            else if (!std::ranges::equal(verified, bytes))
             {
                 conflict = true;
             }
@@ -1037,32 +1046,89 @@ void paged_index::apply(std::span<const index_change> input, std::optional<byte_
     }
 }
 
-std::uint64_t paged_index::visit_page(
+// Keep the unvisited siblings of each level in descending slot order.
+// Expand at most 1,024 checked parents before descending. Even a wide
+// tree needs at most 65,536 waiting children per depth. A resumable
+// scrub consumes only its budget and stops on the first repairable page.
+std::uint64_t paged_index::visit_pages(
     std::vector<page_visit>& pending,
-    bool strict,
     std::vector<std::uint64_t>& seen,
-    scrub_report* report
+    std::size_t budget,
+    scrub_report* report,
+    page_visit* damaged,
+    const page_check& audit
 ) const
 {
-    const auto [ref, level, prefix] = pending.back();
-    auto mask = 1ULL << (ref.slot % 64);
-    auto& word = seen[ref.slot / 64];
-    require(!(word & mask), errc::corrupt, "index page is referenced more than once");
-    auto node = report ? read_node(ref, level, prefix, true, report) : load(ref, level, prefix, strict);
-    pending.pop_back();
-    word |= mask;
-    if (!level)
+    // A full scrub has no step limit. A maintenance cursor budgets
+    // physical pages per member, including any gaps in a merged read.
+    if (budget >= max_pages)
     {
-        return std::popcount(node.mask);
+        budget = SIZE_MAX;
     }
-    for (unsigned i = 64; i-- > 0;)
+    std::uint64_t entries = 0;
+    while (budget && !pending.empty())
     {
-        if ((node.mask >> i) & 1)
+        const auto level = pending.back().level;
+        const auto limit = level ? std::min<std::size_t>(budget, 1024) : budget;
+        std::vector<std::uint32_t> slots;
+        for (auto it = pending.rbegin(); it != pending.rend() && it->level == level && slots.size() < limit; ++it)
         {
-            pending.push_back({node.children[i], static_cast<std::uint8_t>(level - 1), (prefix << 6) | i});
+            // read_replicas spans at most four times the requested
+            // pages and never reads outside the first and last slot.
+            if (!slots.empty() && slots.size() >= budget / 4 && it->ref.slot - slots.front() >= budget)
+            {
+                break;
+            }
+            slots.push_back(it->ref.slot);
+        }
+        budget -= std::min<std::size_t>(4 * slots.size(), slots.back() - slots.front() + 1);
+        std::vector<page_visit> children;
+        bool stop = false;
+        store_.read_replicas(
+            offset_,
+            slots,
+            [&](std::size_t, checkpoint_store::replicas copies)
+            {
+                const auto visit = pending.back();
+                const auto& [ref, depth, prefix] = visit;
+                const auto bit = 1ULL << (ref.slot % 64);
+                auto& word = seen[ref.slot / 64];
+                require(!(word & bit), errc::corrupt, "index page is referenced more than once");
+                const auto before = report ? report->errors : 0;
+                const auto lost = report ? report->unrepairable : 0;
+                const auto node = audit ? audit(visit, copies) : read_node(ref, depth, prefix, true, report, copies);
+                word |= bit;
+                pending.pop_back();
+                if (!depth)
+                {
+                    entries = checked_add(entries, std::popcount(node.mask));
+                }
+                else
+                {
+                    for (auto mask = node.mask; mask; mask &= mask - 1)
+                    {
+                        const auto child = static_cast<unsigned>(std::countr_zero(mask));
+                        children.push_back(
+                            {node.children[child], static_cast<std::uint8_t>(depth - 1), (prefix << 6) | child}
+                        );
+                    }
+                }
+                if (damaged && report && report->errors != before && report->unrepairable == lost)
+                {
+                    *damaged = visit;
+                    stop = true;
+                }
+                return !stop;
+            }
+        );
+        std::ranges::sort(children, std::greater{}, [](const page_visit& page) { return page.ref.slot; });
+        pending.insert(pending.end(), children.begin(), children.end());
+        if (stop)
+        {
+            break;
         }
     }
-    return 0;
+    return entries;
 }
 
 std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) const
@@ -1076,13 +1142,7 @@ std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) c
     {
         return read_level(pending, seen, nullptr);
     }
-    // Strict scrub still reads and compares every replica.
-    std::uint64_t count = 0;
-    while (!pending.empty())
-    {
-        count = checked_add(count, visit_page(pending, true, seen));
-    }
-    return count;
+    return visit_pages(pending, seen, SIZE_MAX);
 }
 
 std::shared_ptr<const paged_index::open_scan> paged_index::begin_scan(std::size_t limit)
@@ -1296,22 +1356,21 @@ bool paged_index::scrub_pages(
             cursor.pending_.push_back({root_, height_, 0});
         }
     }
-    for (std::size_t i = 0; i < max_pages_per_step && !cursor.pending_.empty(); ++i)
+    page_visit found{};
+    cursor.entries_ = checked_add(
+        cursor.entries_,
+        visit_pages(
+            cursor.pending_,
+            cursor.seen_,
+            max_pages_per_step,
+            report ? &cursor.report_ : nullptr,
+            damaged ? &found : nullptr
+        )
+    );
+    if (found.ref.present())
     {
-        const auto visit = cursor.pending_.back();
-        const auto before = cursor.report_.errors;
-        const auto lost = cursor.report_.unrepairable;
-        cursor.entries_ = checked_add(
-            cursor.entries_,
-            visit_page(cursor.pending_, true, cursor.seen_, report ? &cursor.report_ : nullptr)
-        );
-        if (damaged && cursor.report_.errors != before && cursor.report_.unrepairable == lost)
-        {
-            // The caller can copy one path and publish it immediately.
-            // Start the next pass from the new root after publication.
-            *damaged = visit;
-            return false;
-        }
+        *damaged = found;
+        return false;
     }
     if (!cursor.pending_.empty())
     {

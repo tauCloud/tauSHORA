@@ -848,10 +848,12 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
     // Inodes, AVL nodes and proof chains share the same radix leaves.
     // Read those pages in physical order, then follow the links in the
     // original validation order. Drop both working sets on every exit.
-    const bool batch = version_ == 3 && !bounded && !scan_ && live && !deltas;
-    const auto records = batch ? array_.begin_index_scan(index_, 65536) : nullptr;
+    const bool batch = version_ == 3 && !bounded && live;
+    const auto records = batch && !deltas ? array_.begin_index_scan(index_, 262144) : nullptr;
     const bool check_data = verify_data && !metadata_only;
-    const auto sums = batch && check_data ? array_.begin_index_scan(stripe_array::checksum_index, 16384) : nullptr;
+    const auto sums = batch && check_data && !(scan_ && scan_->ordered)
+                          ? array_.begin_index_scan(stripe_array::checksum_index, 65536)
+                          : nullptr;
     free_.prepare(high_);
     std::ranges::fill(free_.words, UINT64_MAX);
     if (high_ % 64)

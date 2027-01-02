@@ -138,6 +138,8 @@ static void degraded_leaf_runs()
         std::mutex mutex;
         std::size_t singles = 0;
         std::set<unsigned> readers;
+        bool scrubbing = false;
+        std::array<std::vector<std::pair<std::uint64_t, std::size_t>>, 4> runs;
         bool injected = false;
         std::vector<std::shared_ptr<storage_device>> devices;
         // Discovery order differs from the certified member order.
@@ -147,6 +149,12 @@ static void degraded_leaf_runs()
             dev->on_auxiliary_read = [&, slot](std::uint64_t at, std::size_t& len)
             {
                 const std::scoped_lock lock(mutex);
+                if (scrubbing)
+                {
+                    check(len && len <= member_transfer, "unbounded scrub read");
+                    runs[slot].emplace_back(at, len);
+                    return;
+                }
                 if (len == page)
                 {
                     ++singles;
@@ -188,7 +196,18 @@ static void degraded_leaf_runs()
             );
             if (present.size() == rig.media.size())
             {
+                scrubbing = true;
                 index.scrub();
+                scrubbing = false;
+                // Recovery distributes windows. Strict scrub compares
+                // the same physical runs across the whole roster.
+                for (const auto& member : runs)
+                {
+                    check(
+                        member == runs.front() && !member.empty() && member.size() < branches + 4,
+                        "scrub did not batch every leaf replica"
+                    );
+                }
             }
         }
         else if (failure == fault::corrupt)
@@ -198,7 +217,9 @@ static void degraded_leaf_runs()
             // corruption independent of missing members.
             if (present.size() == rig.media.size())
             {
+                scrubbing = true;
                 rejects([&] { index.scrub(); });
+                scrubbing = false;
             }
         }
         else

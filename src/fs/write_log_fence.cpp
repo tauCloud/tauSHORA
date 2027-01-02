@@ -392,7 +392,7 @@ void write_log_fence::verify(stripe_array& array, const progress& done)
     );
     array.audit_journal(report, reader.recover());
     stage(done, "journal");
-    array.audit_replicas(report, false, true);
+    array.audit_replicas(report, false);
     stage(done, "replicas");
     array.audit_stripes(report);
     stage(done, "stripes");
@@ -633,7 +633,7 @@ write_log::binding write_log_fence::transition(
     const auto leases = acquire_logs(logs);
 
     stage(done, "assemble");
-    array.audit_replicas(report, false, true);
+    array.audit_replicas(report, false);
     stage(done, "replicas");
     array.audit_stripes(report);
     stage(done, "stripes");

@@ -465,7 +465,8 @@ Without a write log or pending rebuild, `shorafs check` and `shora fs fsck` firs
 scrub the whole array. On damage they write JSON to standard error, then run the usual
 filesystem check. The exit status still reflects that check. A readable file
 can have a damaged replica. See [mounted scrub](shorafs-operations.md#mounted-jobs)
-for the same report on a live volume.
+for the same report on a live volume. The [offline checks](shorafs-open.md#offline-checks)
+read replicas in physical runs and diagnose individual pages.
 
 ### Checking or mounting a large Format 3 namespace read-only
 

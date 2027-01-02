@@ -2,6 +2,7 @@
 #include "stripe_internal.hpp"
 
 #include <algorithm>
+#include <numeric>
 
 namespace tau::shora
 {
@@ -72,6 +73,12 @@ stripe_array::stripe_array(
         );
     }
     replay_journal(&request.report);
+    // A bound Format 3 delta table fills from dense groups of keys.
+    // Detach builds it without opening a logged session first.
+    if (request.log_transition && indexes_.contains(options_.index_cache_id))
+    {
+        index(options_.index_cache_id).tree->prefer_runs_ = true;
+    }
 }
 
 void stripe_array::audit_journal(native_media_audit& report, const journal_recovery& found) const
@@ -126,69 +133,32 @@ void stripe_array::audit_journal(native_media_audit& report, const journal_recov
     }
 }
 
-namespace
+void stripe_array::audit_replicas(native_media_audit& report, bool restore)
 {
-// A fence transition reads every copy. Compare canonical images in
-// physical order. Ignore gaps and cap read amplification at two.
-// Recheck each differing page alone to attribute its damage.
-struct comparison
-{
-    std::uint64_t offset;
-    byte_buffer image;
-};
-
-void compare_pages(const checkpoint_store& store, std::vector<comparison>& pages, auto&& recheck)
-{
-    constexpr auto size = checkpoint_store::page_size;
-    std::ranges::sort(pages, {}, &comparison::offset);
-    for (std::size_t i = 0; i < pages.size();)
-    {
-        const auto first = i;
-        const auto offset = pages[i++].offset;
-        while (i < pages.size() && pages[i].offset - offset < std::min(member_transfer, 2 * (i - first + 1) * size))
-        {
-            ++i;
-        }
-        const auto length = pages[i - 1].offset - offset + size;
-        std::vector<bool> differs(i - first);
-        for (std::uint32_t m = 0; m < store.config().members; ++m)
-        {
-            const auto bytes = try_or_none([&] { return store.read_auxiliary(m, offset, length); });
-            for (auto j = first; j < i; ++j)
-            {
-                if (!bytes || bytes->size() != length
-                    || !std::ranges::equal(std::span(*bytes).subspan(pages[j].offset - offset, size), pages[j].image))
-                {
-                    differs[j - first] = true;
-                }
-            }
-        }
-        for (auto j = first; j < i; ++j)
-        {
-            if (differs[j - first])
-            {
-                recheck(pages[j].offset, pages[j].image);
-            }
-        }
-    }
-    pages.clear();
-}
-} // namespace
-
-void stripe_array::audit_replicas(native_media_audit& report, bool restore, bool compare_runs)
-{
+    using copies = checkpoint_store::replicas;
     // The canonical image must also exist on disk. A cached decode alone
     // never authorizes repair. Preserve every matching copy throughout.
-    auto replicas = [&](std::uint64_t offset, const byte_buffer& expected, bool page)
+    auto replicas = [&](std::uint64_t offset, const byte_buffer& expected, bool page, copies batch = {})
     {
         std::vector<std::uint32_t> damaged;
         for (std::uint32_t member = 0; member < store_.config().members; ++member)
         {
-            auto raw = try_or_none([&] { return store_.read_auxiliary(member, offset, expected.size()); });
-            if (!raw || *raw != expected)
+            byte_buffer raw;
+            const auto bytes = try_or_none(
+                [&]() -> std::span<const std::uint8_t>
+                {
+                    if (!batch.empty())
+                    {
+                        return value_or_throw(batch[member]);
+                    }
+                    raw = store_.read_auxiliary(member, offset, expected.size());
+                    return raw;
+                }
+            );
+            if (!bytes || !std::ranges::equal(*bytes, expected))
             {
                 require(
-                    !page || !raw || crc32c(*raw) != crc32c(expected),
+                    !page || !bytes || crc32c(*bytes) != crc32c(expected),
                     errc::corrupt,
                     "native audit found conflicting valid page replicas"
                 );
@@ -213,68 +183,69 @@ void stripe_array::audit_replicas(native_media_audit& report, bool restore, bool
         }
     };
     constexpr auto page_size = checkpoint_store::page_size;
-    std::vector<comparison> pages;
-    const auto finish = [&]
-    { compare_pages(store_, pages, [&](auto offset, const auto& image) { replicas(offset, image, true); }); };
-    const auto compare = [&](std::uint64_t offset, byte_buffer expected)
+    const auto& directory = durable_map_.directory;
+    for (std::size_t first = 0; first < directory.size(); first += 8192)
     {
-        if (compare_runs && !restore)
+        const auto count = std::min<std::size_t>(8192, directory.size() - first);
+        std::vector<std::uint32_t> order(count);
+        std::iota(order.begin(), order.end(), first);
+        std::ranges::sort(order, {}, [&](auto i) { return directory[i].slot; });
+        std::vector<std::uint32_t> slots;
+        slots.reserve(count);
+        for (auto i : order)
         {
-            pages.push_back({offset, std::move(expected)});
-            if (pages.size() == 32_MiB / page_size)
+            slots.push_back(directory[i].slot);
+        }
+        store_.read_replicas(
+            durable_map_.offset,
+            slots,
+            [&](std::size_t i, copies batch)
             {
-                finish();
+                const auto expected = map_page(durable_map_, order[i]);
+                require(
+                    crc32c(expected) == directory[order[i]].checksum,
+                    errc::corrupt,
+                    "native audit map image mismatch"
+                );
+                replicas(durable_map_.offset + slots[i] * page_size, expected, true, batch);
+                report.map_pages += !restore;
+                return true;
             }
-        }
-        else
-        {
-            replicas(offset, expected, true);
-        }
-    };
-    for (std::uint32_t page = 0; page < durable_map_.directory.size(); ++page)
-    {
-        const auto& ref = durable_map_.directory[page];
-        auto expected = map_page(durable_map_, page);
-        require(crc32c(expected) == ref.checksum, errc::corrupt, "native audit map image mismatch");
-        compare(durable_map_.offset + ref.slot * page_size, std::move(expected));
-        report.map_pages += !restore;
+        );
     }
-    finish();
     for (const auto& [id, item] : indexes_)
     {
         (void)id;
         const auto& tree = *item.tree;
         require(tree.membership_ready(), errc::resource, "native index membership needs reconstruction");
-        std::vector<paged_index::page_visit> pending;
-        if (tree.root_.present())
+        if (!tree.root_.present())
         {
-            pending.push_back({tree.root_, tree.height_, 0});
+            continue;
         }
-        // Follow immutable root references, never the journal overlay.
-        while (!pending.empty())
-        {
-            const auto work = pending.back();
-            pending.pop_back();
-            const auto node = tree.load(work.ref, work.level, work.prefix);
-            auto expected = tree.encode(node, work.ref);
-            require(crc32c(expected) == work.ref.checksum, errc::corrupt, "native audit index image mismatch");
-            const auto offset = tree.offset_ + work.ref.slot * page_size;
-            compare(offset, std::move(expected));
-            report.index_pages += !restore;
-            if (work.level)
+        // Follow only the durable root. A cached canonical node still
+        // has to match every byte on media. For a cold node select a
+        // verified source from the same run, without a separate read.
+        std::vector<paged_index::page_visit> pending{{tree.root_, tree.height_, 0}};
+        std::vector<std::uint64_t> seen(tree.bitmap_.size());
+        tree.visit_pages(
+            pending,
+            seen,
+            SIZE_MAX,
+            nullptr,
+            nullptr,
+            [&](const auto& work, copies batch)
             {
-                for (unsigned i = 0; i < 64; ++i)
-                {
-                    if ((node.mask >> i) & 1)
-                    {
-                        pending.push_back(
-                            {node.children[i], static_cast<std::uint8_t>(work.level - 1), (work.prefix << 6) | i}
-                        );
-                    }
-                }
+                const auto& [ref, level, prefix] = work;
+                const auto node = tree.cache_index_.contains(ref)
+                                      ? tree.load(ref, level, prefix)
+                                      : tree.read_node(ref, level, prefix, false, nullptr, batch);
+                const auto expected = tree.encode(node, ref);
+                require(crc32c(expected) == ref.checksum, errc::corrupt, "native audit index image mismatch");
+                replicas(tree.offset_ + ref.slot * page_size, expected, true, batch);
+                report.index_pages += !restore;
+                return node;
             }
-        }
-        finish();
+        );
     }
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
@@ -288,8 +259,10 @@ void stripe_array::audit_replicas(native_media_audit& report, bool restore, bool
     }
 }
 
-std::vector<std::uint32_t> stripe_array::audit_stripes(native_media_audit& report) const
+std::vector<std::uint32_t> stripe_array::audit_stripes(native_media_audit& report)
 {
+    const auto checksums = index(checksum_index).tree->begin_scan(65536);
+    const auto units = relocation_units(member_transfer);
     std::vector<std::uint32_t> damaged;
     for (std::uint32_t index = 0; index < zone_count_; ++index)
     {
@@ -320,6 +293,10 @@ std::vector<std::uint32_t> stripe_array::audit_stripes(native_media_audit& repor
         }
         for (std::size_t stripe = 0; stripe < stripe_count(zone); ++stripe)
         {
+            if (stripe % units == 0)
+            {
+                fill_run(probe, zone, stripe, std::min(stripe_count(zone), stripe + units), false);
+            }
             ++report.stripes;
             probe.bad = 0;
             try

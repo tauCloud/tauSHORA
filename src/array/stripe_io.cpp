@@ -151,7 +151,22 @@ stripe_array::stripe_probe stripe_array::read_run(
 )
 {
     auto probe = probe_zone(zone);
+    fill_run(probe, zone, first, end, strict);
+    return probe;
+}
+
+// An offline pass has already checked the zone pointers. Retain those
+// exact limits across all runs instead of reporting the zone again.
+void stripe_array::fill_run(
+    stripe_probe& probe,
+    const zone_mapping& zone,
+    std::size_t first,
+    std::size_t end,
+    bool strict
+)
+{
     probe.first = first;
+    probe.runs.clear();
     probe.runs.resize(devices_.size());
     const auto offset = checked_add(
         checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
@@ -175,14 +190,14 @@ stripe_array::stripe_probe stripe_array::read_run(
         const auto& result = batch.result(j);
         if (!result)
         {
-            if (strict || (result.code() != errc::io && result.code() != errc::unavailable))
+            if (strict
+                || (result.code() != errc::io && result.code() != errc::unavailable && result.code() != errc::corrupt))
             {
                 throw error(result.code(), result.message());
             }
             probe.runs[slots[j]] = {};
         }
     }
-    return probe;
 }
 
 std::vector<byte_buffer> stripe_array::copy_run(

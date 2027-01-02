@@ -1260,8 +1260,8 @@ private:
     };
 
     stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
-    void audit_replicas(native_media_audit& report, bool restore, bool compare_runs = false);
-    std::vector<std::uint32_t> audit_stripes(native_media_audit& report) const;
+    void audit_replicas(native_media_audit& report, bool restore);
+    std::vector<std::uint32_t> audit_stripes(native_media_audit& report);
     void audit_journal(native_media_audit& report, const journal_recovery& found) const;
     void attach(std::vector<std::shared_ptr<zoned_device>> devices, bool require_leases = false);
     byte_buffer encode() const;
@@ -1323,6 +1323,7 @@ private:
     // Relocation uses unowned scratch. Finish every write before the
     // band barrier and verify every member before changing ownership.
     std::size_t relocation_units(std::size_t budget) const;
+    void fill_run(stripe_probe& probe, const zone_mapping& zone, std::size_t first, std::size_t end, bool strict);
     stripe_probe read_run(const zone_mapping& zone, std::size_t first, std::size_t end, bool strict = false);
     std::vector<byte_buffer> copy_run(
         const zone_mapping& source,

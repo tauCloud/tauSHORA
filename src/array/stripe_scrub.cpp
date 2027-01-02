@@ -356,6 +356,8 @@ scrub_report stripe_array::scrub_media()
         paged_index::scrub_cursor cursor;
         (void)item.tree->scrub_pages(cursor, paged_index::max_pages, &report);
     }
+    const auto checksums = index(checksum_index).tree->begin_scan(65536);
+    const auto units = relocation_units(member_transfer);
     for (std::uint32_t index = 0; index < zone_count_; ++index)
     {
         const auto& zone = mapping(index);
@@ -364,6 +366,10 @@ scrub_report stripe_array::scrub_media()
             auto probe = probe_zone(zone);
             for (std::size_t stripe = 0; stripe < zone.sealed; ++stripe)
             {
+                if (stripe % units == 0)
+                {
+                    fill_run(probe, zone, stripe, std::min(stripe_count(zone), stripe + units), false);
+                }
                 scrub_stripe(zone, stripe, probe, report);
             }
         }

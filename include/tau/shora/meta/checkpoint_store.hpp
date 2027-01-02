@@ -223,8 +223,17 @@ private:
 
     // Sorted, unique slots in an auxiliary arena. An empty span means
     // the run failed or was short. The owner verifies and retries by page.
+    // The result counts the requested pages read, without any gaps.
     using page_reader = std::function<void(std::size_t, std::uint32_t, std::span<const std::uint8_t>)>;
     std::size_t read_pages(std::uint64_t base, std::span<const std::uint32_t> slots, const page_reader& visit);
+    // One result per roster slot, valid only during the callback. A
+    // false return stops the walk after this page.
+    using replicas = std::span<const result<std::span<const std::uint8_t>>>;
+    void read_replicas(
+        std::uint64_t base,
+        std::span<const std::uint32_t> slots,
+        const std::function<bool(std::size_t, replicas)>& visit
+    );
     static checkpoint_store select(
         std::vector<std::shared_ptr<storage_device>> devices,
         bool allow_writes,
