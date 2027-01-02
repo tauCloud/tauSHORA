@@ -198,6 +198,7 @@ private:
     head head_;
     anchor visible_;
     std::vector<byte_buffer> pending_;
+    byte_buffer spare_;
     std::size_t staged_ = 0;
     std::uint64_t staged_bytes_ = 0;
     // One entry per frame above F, including pending appends. Each

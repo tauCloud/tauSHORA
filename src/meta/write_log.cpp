@@ -551,7 +551,7 @@ writer::~writer() = default;
 anchor writer::append(operation type, std::span<const item> items)
 {
     require(!failed_, errc::io, "log writer fenced");
-    visible_ = codec::encode(config_, head_, visible_, type, items, pending_, retained_);
+    visible_ = codec::encode(config_, head_, visible_, type, items, pending_, retained_, spare_);
     return visible_;
 }
 
@@ -575,6 +575,10 @@ void writer::stage_body()
         }
     );
     staged_bytes_ += bytes.size();
+    // Both legs consumed this range. Keep the index for the flush,
+    // but recycle its storage independently of any in-flight group.
+    spare_.clear();
+    spare_.swap(pending_[staged_]);
     ++staged_;
     failed_ = false;
 }

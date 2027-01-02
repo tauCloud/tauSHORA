@@ -34,7 +34,8 @@ anchor encode(
     operation type,
     std::span<const item> items,
     std::vector<byte_buffer>& pending,
-    frame_index& retained
+    frame_index& retained,
+    byte_buffer& spare
 );
 
 // Scan from the older floor, if any. This also proves the relationship

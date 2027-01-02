@@ -9,8 +9,61 @@
 
 namespace tau::shora::write_log
 {
+namespace
+{
+// Keep one allocation on the thread that released the last reference.
+// A read can outlive both the eviction and the preparing thread.
+thread_local byte_buffer* spare_page = nullptr;
+
+struct page_storage
+{
+    byte_buffer data;
+
+    explicit page_storage(std::span<const std::uint8_t> source)
+    {
+        struct slot
+        {
+            byte_buffer bytes;
+
+            slot() = default;
+            slot(const slot&) = delete;
+            slot& operator=(const slot&) = delete;
+
+            ~slot()
+            {
+                spare_page = nullptr;
+            }
+        };
+
+        thread_local slot cache;
+        spare_page = &cache.bytes;
+        data.swap(cache.bytes);
+        data.assign(source.begin(), source.end());
+    }
+
+    page_storage(const page_storage&) = delete;
+    page_storage& operator=(const page_storage&) = delete;
+
+    ~page_storage()
+    {
+        if (spare_page)
+        {
+            data.swap(*spare_page);
+        }
+    }
+};
+
+std::shared_ptr<const byte_buffer> copy_page(std::span<const std::uint8_t> source)
+{
+    require(source.size() == block_bytes, errc::invalid, "expected a whole log page");
+    auto storage = std::make_shared<page_storage>(source);
+    const auto* data = &storage->data;
+    return {std::move(storage), data};
+}
+} // namespace
+
 prepared_page::prepared_page(std::span<const std::uint8_t> source, std::uint64_t ino, std::uint64_t at)
-    : bytes(std::make_shared<const byte_buffer>(source.begin(), source.end()))
+    : bytes(copy_page(source))
     , checksum(crc32c(*bytes))
     , inode(ino)
     , offset(at)
@@ -29,7 +82,6 @@ prepared_page::prepared_page(std::span<const std::uint8_t> source, std::uint64_t
           }()
       )
 {
-    require(source.size() == block_bytes, errc::invalid, "expected a whole log page");
 }
 } // namespace tau::shora::write_log
 
@@ -206,28 +258,25 @@ struct frame_fields
     std::uint32_t payload, length, count;
 };
 
-byte_buffer frame_header(
+std::array<std::uint8_t, header_bytes> frame_header(
     const binding& config,
     const anchor& previous,
     std::uint64_t position,
     const frame_fields& fields
 )
 {
-    encoder e;
-    e.bytes.reserve(header_bytes);
-    e.u64(frame_magic);
-    e.u32(version);
-    e.u32(static_cast<std::uint32_t>(fields.type));
-    e.u32(0);
-    put(e, config.epoch);
-    e.u64(position / config.segment_bytes);
-    e.u64(position);
-    e.u64(previous.lsn + 1);
-    put(e, previous.chain);
-    e.u32(fields.payload);
-    e.u32(fields.length);
-    e.u32(fields.count);
-    return seal(std::move(e), header_bytes);
+    std::array<std::uint8_t, header_bytes> header{};
+    byte_writer out(header);
+    require(
+        out.u64(frame_magic) && out.u32(version) && out.u32(static_cast<std::uint32_t>(fields.type)) && out.u32(0)
+            && out.bytes(config.epoch) && out.u64(position / config.segment_bytes) && out.u64(position)
+            && out.u64(previous.lsn + 1) && out.bytes(previous.chain) && out.u32(fields.payload)
+            && out.u32(fields.length) && out.u32(fields.count) && out.zeros(out.remaining() - 4)
+            && out.u32(crc32c(header)),
+        errc::bounds,
+        "log frame header"
+    );
+    return header;
 }
 
 void check_item(operation type, const item& value, std::uint64_t lsn, errc failure)
@@ -251,43 +300,36 @@ void check_item(operation type, const item& value, std::uint64_t lsn, errc failu
     );
 }
 
-// Feed the exact item headers to SHA-256. The page header already
-// contains its CRC. Metadata has no stored per-item CRC, so append it
-// to the digest input only. Length and type delimit every contribution.
-void put_item(encoder& e, encoder& headers, const item& value)
+// Encode each item header once. Only the chain sees a metadata CRC.
+void put_item(encoder& frame, byte_writer& headers, const item& value)
 {
-    auto start = e.bytes.size();
+    const auto start = headers.position();
     const auto* image = value.prepared;
     const bool page = value.type == item_type::page;
+    const auto sum =
+        image && page && image->bytes->data() == value.bytes.data() ? image->checksum : crc32c(value.bytes);
     // O_APPEND and retries can change the resolved file offset.
     if (page && image && image->inode == value.inode && image->offset == value.offset)
     {
-        put(e, image->prefix);
+        require(static_cast<bool>(headers.bytes(image->prefix)), errc::bounds, "log page prefix");
     }
     else
     {
-        e.u32(static_cast<std::uint32_t>(value.type));
-        e.u32(static_cast<std::uint32_t>(value.bytes.size()) + (page ? 36 : 0));
-        if (page)
-        {
-            e.u64(value.inode);
-            e.u64(value.offset);
-        }
+        require(
+            headers.u32(static_cast<std::uint32_t>(value.type))
+                && headers.u32(static_cast<std::uint32_t>(value.bytes.size()) + (page ? 36 : 0))
+                && (!page || (headers.u64(value.inode) && headers.u64(value.offset))),
+            errc::bounds,
+            "log item prefix"
+        );
     }
-    if (page)
-    {
-        e.u64(value.user_lsn);
-        e.u64(value.dirty_since);
-    }
-    put(headers, bytes(e.bytes).subspan(start));
-    const auto sum =
-        image && page && image->bytes->data() == value.bytes.data() ? image->checksum : crc32c(value.bytes);
-    headers.u32(sum);
-    if (page)
-    {
-        e.u32(sum);
-    }
-    put(e, value.bytes);
+    require(
+        (!page || (headers.u64(value.user_lsn) && headers.u64(value.dirty_since))) && headers.u32(sum),
+        errc::bounds,
+        "log item fields"
+    );
+    put(frame, headers.written().subspan(start, page ? 44 : 8));
+    put(frame, value.bytes);
 }
 
 std::vector<item> read_items(bytes body, const frame_fields& fields, const anchor& point, bytes header)
@@ -675,7 +717,8 @@ anchor encode(
     operation type,
     std::span<const item> items,
     std::vector<byte_buffer>& pending,
-    frame_index& retained
+    frame_index& retained,
+    byte_buffer& spare
 )
 {
     require(durable.generation < UINT64_MAX, errc::bounds, "log generation exhausted");
@@ -717,8 +760,13 @@ anchor encode(
         static_cast<std::uint32_t>(items.size())
     };
     const auto prefix = frame_header(config, previous, position, fields);
-    encoder headers;
-    headers.bytes.reserve(44 * items.size());
+    std::array<std::uint8_t, 88> local{};
+    byte_buffer large;
+    if (items.size() > 2)
+    {
+        large.resize(44 * items.size());
+    }
+    byte_writer headers(large.empty() ? std::span<std::uint8_t>(local) : std::span<std::uint8_t>(large));
 
     // Adjacent small frames share the body transfer. Never
     // join across a segment. Reserve before borrowing the previous buffer.
@@ -736,6 +784,8 @@ anchor encode(
     }
     else
     {
+        frame.bytes.swap(spare);
+        frame.bytes.clear();
         frame.bytes.reserve(length);
     }
     const auto start = frame.bytes.size();
@@ -746,14 +796,16 @@ anchor encode(
         {
             put_item(frame, headers, value);
         }
-        frame.bytes.resize(start + length - trailer_bytes);
-        frame.u32(fields.length);
-        frame.u64(lsn);
-        frame.u64(end_magic);
+        frame.bytes.resize(start + length);
+        byte_writer trailer(std::span(frame.bytes).last(trailer_bytes));
         // The frame header includes its predecessor and absolute position.
         // Recovery regenerates any intervening PAD and segment header.
-        const auto chain = checksum({prefix, headers.bytes});
-        put(frame, chain);
+        const auto chain = checksum({prefix, headers.written()});
+        require(
+            trailer.u32(fields.length) && trailer.u64(lsn) && trailer.u64(end_magic) && trailer.bytes(chain),
+            errc::bounds,
+            "log frame trailer"
+        );
 
         auto header_hash = retained.empty() ? durable.floor_header : retained.back().second;
         if (end % config.segment_bytes == 0)
