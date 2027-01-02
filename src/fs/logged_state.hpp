@@ -146,6 +146,19 @@ struct logged_session::state
         std::shared_ptr<const shora_fs::extent> direct{};
     };
 
+    struct clean_image
+    {
+        dirty_set::key id{};
+        location ref{};
+        std::uint32_t crc = 0;
+    };
+
+    std::vector<clean_image> recent;
+    std::uint64_t installed_hits = 0;
+    clean_image& candidate(dirty_set::key id);
+    const clean_image* installed(dirty_set::key id);
+    void invalidate(std::uint64_t ino, std::uint64_t start, std::uint64_t stop);
+
     void prepare_images(std::size_t count) const;
     void commit_images();
     const dirty* inline_page(std::uint64_t ino, std::uint64_t offset) const;

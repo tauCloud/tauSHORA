@@ -267,6 +267,7 @@ wl::recovery_points logged_session::state::reset(bool visible_index)
         require(base->format_version() == 3, errc::unsupported, "write log requires shoraFS Format 3");
     }
     bypass_pages = 0;
+    std::ranges::fill(recent, clean_image{});
     names = {};
     if (visible_index)
     {
@@ -691,6 +692,7 @@ logged_session::statistics logged_session::stats() const
     result.occupied_bytes = (s.records.empty() ? end : s.records.back().point.end) - floor + floor % segment;
     result.overlay_inodes = s.nodes.size() - 1;
     result.directory_visits = s.directory_visits;
+    result.installed_hits = s.installed_hits;
     result.dirty_bytes = (s.heat->size() - s.discarded_pages) * page;
     result.pinned_bytes = s.heat->pinned_pages() * page;
     result.retained_bytes = (s.heat->hot_pages() - s.discarded_hot) * page;
@@ -2697,7 +2699,18 @@ void logged_session::state::rebase(
         yield_slice();
         if (!discarded.contains(p.id.ino) && heat->erase(p.id, p.lsn))
         {
-            valid(nodes.at(p.id.ino).pages.erase(p.id.offset) == 1);
+            auto& pages = nodes.at(p.id.ino).pages;
+            const auto it = pages.find(p.id.offset);
+            valid(it != pages.end() && it->second.lsn == p.lsn);
+            if (!recent.empty() && it->second.length == page)
+            {
+                const auto& ref = std::get<location>(it->second.data);
+                if (ref.resident())
+                {
+                    candidate(p.id) = {p.id, ref, it->second.crc};
+                }
+            }
+            pages.erase(it);
         }
     }
     // A charge lives at the last record in a replacement chain.
@@ -4457,6 +4470,10 @@ void logged_session::state::content(
             install(offset, value);
         }
         node.pages.merge(replacement);
+    }
+    if (!recent.empty() && (writing || punching || shrink))
+    {
+        invalidate(f.ino, start, stop);
     }
     visible_bytes = visible_bytes - old.allocated + f.allocated;
     node.info = std::move(f);

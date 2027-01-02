@@ -2,6 +2,61 @@
 
 namespace tau::shora
 {
+void logged_session::cache_installed(std::size_t bytes)
+{
+    state_->recent.assign(std::min(bytes / page, state_->image_limit), {});
+}
+
+void logged_session::drop_installed(std::uint64_t ino)
+{
+    state_->invalidate(ino, 0, UINT64_MAX);
+}
+
+auto logged_session::state::candidate(dirty_set::key id) -> clean_image&
+{
+    return recent[(id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page) % recent.size()];
+}
+
+void logged_session::state::invalidate(std::uint64_t ino, std::uint64_t start, std::uint64_t stop)
+{
+    // A sparse punch or truncate can span the entire address space.
+    if (stop == UINT64_MAX || (stop - start) / page >= recent.size())
+    {
+        for (auto& entry : recent)
+        {
+            if (entry.id.ino == ino && entry.id.offset >= start && entry.id.offset < stop)
+            {
+                entry = {};
+            }
+        }
+        return;
+    }
+    for (auto offset = start; offset < stop; offset += page)
+    {
+        auto& entry = candidate({ino, offset});
+        if (entry.id == dirty_set::key{ino, offset})
+        {
+            entry = {};
+        }
+    }
+}
+
+auto logged_session::state::installed(dirty_set::key id) -> const clean_image*
+{
+    if (recent.empty() || id.offset % page)
+    {
+        return nullptr;
+    }
+    const auto& entry = candidate(id);
+    if (entry.id != id || !entry.ref.resident())
+    {
+        return nullptr;
+    }
+    // Inode numbers are never reused. Unlink can leave a live handle.
+    const auto* f = visible(id.ino);
+    return f && id.offset < f->size && f->size - id.offset >= page ? &entry : nullptr;
+}
+
 // Reserve before admission. The current group can exceed the target
 // on a small ring, but is itself bounded by max_group_bytes.
 void logged_session::state::prepare_images(std::size_t count) const
@@ -99,16 +154,23 @@ auto logged_session::state::inline_page(std::uint64_t ino, std::uint64_t offset)
 // read. Retain only immutable bytes or an absolute address and CRC.
 auto logged_session::prepare_image(std::uint64_t ino, std::uint64_t offset) const -> std::optional<image_read>
 {
-    const auto& s = *state_;
+    auto& s = *state_;
     const auto* value = s.inline_page(ino, offset);
-    if (!value)
-    {
-        return {};
-    }
-    const auto& ref = std::get<state::location>(value->data);
     image_read read(*this);
     read.ino_ = ino;
     read.offset_ = offset;
+    if (!value)
+    {
+        if (const auto* entry = s.installed({ino, offset}))
+        {
+            read.crc_ = entry->crc;
+            read.position_ = entry->ref.position;
+            read.bytes_ = entry->ref.current()->bytes;
+            return read;
+        }
+        return {};
+    }
+    const auto& ref = std::get<state::location>(value->data);
     read.lsn_ = value->lsn;
     read.crc_ = value->crc;
     read.position_ = ref.position;
@@ -134,6 +196,10 @@ void logged_session::image_read::fetch()
         {
             bytes_.reset();
         }
+        return;
+    }
+    if (!lsn_)
+    {
         return;
     }
     // Binding and log handles are immutable for the life of a session.
@@ -166,7 +232,20 @@ void logged_session::image_read::fetch()
 
 std::shared_ptr<const byte_buffer> logged_session::image_read::finish() const
 {
-    const auto& s = *owner_->state_;
+    auto& s = *owner_->state_;
+    if (!lsn_)
+    {
+        // A clean hint never authorizes a log read. A stale slot or
+        // failed CRC falls back to the current authoritative mapping.
+        const auto* entry = s.installed({ino_, offset_});
+        if (!bytes_ || !entry || entry->ref.position != position_)
+        {
+            return {};
+        }
+        s.images.splice(s.images.begin(), s.images, entry->ref.current());
+        ++s.installed_hits;
+        return bytes_;
+    }
     const auto* value = s.inline_page(ino_, offset_);
     if (!value || value->lsn != lsn_ || std::get<state::location>(value->data).position != position_)
     {

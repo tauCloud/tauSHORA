@@ -137,6 +137,10 @@ public:
     };
 
     std::optional<image_read> prepare_image(std::uint64_t ino, std::uint64_t offset) const;
+    // Index still-resident images after verified installation. No extra
+    // payload storage. Zero disables the index.
+    void cache_installed(std::size_t bytes);
+    void drop_installed(std::uint64_t ino);
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     // Check the fence without waiting for an in-flight native submission.
     // Only published metadata and inline images can be observed meanwhile.
@@ -243,6 +247,7 @@ public:
         std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
         std::uint32_t members = 0;
         std::uint64_t referenced_pages = 0, queued_pages = 0, direct_retries = 0;
+        std::uint64_t installed_hits = 0;
     };
 
     // Immutable validation counters before applying the log suffix.

@@ -87,6 +87,10 @@ logged_mount::logged_mount(
     if (writable)
     {
         session_.enable_pipeline(mutex_, io::backend::threads, yield_receiver);
+        if (automatic)
+        {
+            session_.cache_installed(cache_bytes);
+        }
     }
 }
 
@@ -298,6 +302,7 @@ void logged_mount::cache_file(
             cache_.unpin(source, offset, length);
             break;
         case op::drop:
+            session_.drop_installed(ino);
             cache_.invalidate(ino);
             break;
     }
@@ -466,6 +471,7 @@ void logged_mount::report(std::ostream& out) const
 {
     out << R"(,"syncs":)" << counters_.syncs << R"(,"barrier_ns":)" << counters_.barrier_ns;
     report_log(out, log_stats());
+    out << R"(,"log_installed_hits":)" << session_.stats().installed_hits;
 #if defined(TAU_SHORA_DISPATCH)
     const auto work = session_.stats();
     out << R"(,"log_selection_scans":)" << work.selection_scans << R"(,"log_selection_records":)"
