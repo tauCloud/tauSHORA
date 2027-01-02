@@ -127,10 +127,19 @@ public:
     ) const;
     std::optional<page> find(key id, std::uint64_t now_ms) const;
 
+    // A live slot is stable through rotations and replacement. Erasure
+    // releases it for reuse. Zero denotes a miss.
+    std::uint32_t slot_for(key id) const;
     // Supply the recorded first dirty time when replay starts mid-life.
-    void write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::optional<std::uint64_t> first_ms = {});
+    std::uint32_t write(
+        key id,
+        std::uint64_t lsn,
+        std::uint64_t now_ms,
+        std::optional<std::uint64_t> first_ms = {},
+        std::uint32_t hint = 0
+    );
     // Reconstruct a surviving copy whose source is below the replay floor.
-    void restore(const page& value);
+    std::uint32_t restore(const page& value);
     bool carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn);
     // After durable placement, or invalidation by a truncate or deletion.
     bool erase(key id, std::uint64_t source_lsn);

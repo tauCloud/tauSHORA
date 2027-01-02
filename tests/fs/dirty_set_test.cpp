@@ -24,9 +24,10 @@ void versions()
     dirty_set set(1);
     rejects([&] { set.write(a, 0, 0); });
     rejects([&] { set.write({2, 1}, 1, 0); });
-    set.write(a, 1, 0);
+    auto slot = set.write(a, 1, 0);
+    check(slot && set.slot_for(a) == slot, "live heat slot");
     check(!set.select({1, 999}).through && set.select({1, 1000}).write.size() == 1, "cold batch deadline");
-    set.write(a, 2, 10000);
+    check(set.write(a, 2, 10000, {}, slot) == slot, "overwrite keeps the slot");
     rejects([&] { set.write(a, 2, 10001); });
     rejects([&] { set.write(b, 3, 10001); });
     check(!set.erase(a, 1) && !set.carry(a, 1, 3), "late completion cannot replace a newer write");
@@ -35,7 +36,8 @@ void versions()
     check(!set.select({3, 69999}).through && set.select({3, 70000}).write.size() == 1, "hot idle deadline");
     check(!set.find(a, UINT64_MAX)->rewrites, "long idle decays without a wide shift");
     check(set.erase(a, 3) && !set.find(a, 0), "remove current version");
-    set.write(b, 4, 2000000, 0);
+    check(!set.slot_for(a) && set.write(b, 4, 2000000, 0, slot) == slot, "reuse a retired slot");
+    rejects([&] { set.write(a, 5, 2000001, {}, slot); });
     set.write(b, 5, 2000001);
     check(set.select({5, 2000001}).write.size() == 1, "replayed first dirty time caps hot life");
     set.erase(b, 5);

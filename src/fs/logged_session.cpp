@@ -208,6 +208,7 @@ logged_session::logged_session(
         {frame_limit(s.config), s.index.slots / new_slots, s.config.segment_bytes * s.config.segments / page}
     );
     s.heat = std::make_unique<dirty_set>(limit, options);
+    s.by_slot.resize(limit + 1);
     if (limit >= 32768)
     {
         s.heat->begin_replay();
@@ -1709,7 +1710,7 @@ void logged_session::state::carry(items frame)
         if (heat)
         {
             last_ms = std::max(last_ms, last);
-            heat->restore(
+            auto slot = heat->restore(
                 {id,
                  space.visible + 1,
                  image.user_lsn,
@@ -1718,6 +1719,7 @@ void logged_session::state::carry(items frame)
                  rewrites,
                  hot != 0}
             );
+            by_slot[slot] = node.pages.find(offset);
         }
     }
     else
@@ -3314,6 +3316,7 @@ void logged_session::state::submit(
         frame = large;
     }
     frame = frame.first(count + 1);
+    std::uint32_t slot = 0;
     tx.previous.reserve(count);
     if (count)
     {
@@ -3330,7 +3333,11 @@ void logged_session::state::submit(
                 offset = offsets.front();
                 offsets = offsets.subspan(1);
             }
-            const auto it = pages.find(offset);
+            if (prepared)
+            {
+                slot = heat->slot_for({tx.result.ino, offset});
+            }
+            const auto it = prepared ? (slot ? by_slot[slot] : pages.end()) : pages.find(offset);
             const bool clean = it == pages.end() || it->second.direct;
             tx.previous.push_back(clean ? 0 : it->second.lsn);
             if (tx.previous.back() && tx.previous.back() <= installing)
@@ -3356,7 +3363,7 @@ void logged_session::state::submit(
         const auto known = prepared ? touched.find(tx.result.ino) : touched.end();
         if (known != touched.end())
         {
-            content(std::move(tx), frame, images, payload);
+            content(std::move(tx), frame, images, payload, slot);
             known->second = space.visible;
         }
         else
@@ -4111,7 +4118,8 @@ void logged_session::state::content(
     transaction tx,
     items frame,
     std::span<byte_buffer> images,
-    std::span<const std::uint8_t> payload
+    std::span<const std::uint8_t> payload,
+    std::uint32_t slot
 )
 {
     auto& f = tx.result;
@@ -4198,7 +4206,7 @@ void logged_session::state::content(
             item.type == wl::item_type::page && item.inode == f.ino && item.offset == at
             && item.user_lsn == space.visible + 1 && item.bytes.size() == page
         );
-        hint = node.pages.lower_bound(at);
+        hint = slot ? by_slot[slot] : node.pages.lower_bound(at);
         auto it = hint != node.pages.end() && hint->first == at ? hint : node.pages.end();
         if (it == node.pages.end() && hint != node.pages.begin())
         {
@@ -4429,7 +4437,7 @@ void logged_session::state::content(
         }
         node.pages.erase(first, node.pages.end());
     }
-    const auto install = [&](std::uint64_t offset, const dirty& value)
+    const auto install = [&](std::uint64_t offset, const dirty& value) -> std::uint32_t
     {
         const auto end = offset + std::max(value.length, page);
         auto it = single ? hint : node.pages.lower_bound(offset);
@@ -4445,29 +4453,42 @@ void logged_session::state::content(
         if (heat && !value.direct)
         {
             last_ms = std::max(last_ms, millis(f.attrs.ctime_ns));
-            heat->write(
+            return heat->write(
                 {f.ino, offset},
                 space.visible,
                 millis(f.attrs.ctime_ns),
-                millis(std::bit_cast<std::int64_t>(value.since))
+                millis(std::bit_cast<std::int64_t>(value.since)),
+                slot
             );
         }
+        return 0;
     };
     if (update)
     {
-        install(hint->first, *update);
+        if (auto i = install(hint->first, *update))
+        {
+            by_slot[i] = hint;
+        }
         hint->second = std::move(*update);
     }
     else if (single)
     {
-        install(replacement.begin()->first, replacement.begin()->second);
-        node.pages.insert(hint, replacement.extract(replacement.begin()));
+        auto i = install(replacement.begin()->first, replacement.begin()->second);
+        auto inserted = node.pages.insert(hint, replacement.extract(replacement.begin()));
+        if (i)
+        {
+            by_slot[i] = inserted;
+        }
     }
     else
     {
-        for (const auto& [offset, value] : replacement)
+        // map::merge preserves iterators into transferred nodes.
+        for (auto it = replacement.begin(); it != replacement.end(); ++it)
         {
-            install(offset, value);
+            if (auto i = install(it->first, it->second))
+            {
+                by_slot[i] = it;
+            }
         }
         node.pages.merge(replacement);
     }

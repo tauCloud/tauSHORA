@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iterator>
 #include <tuple>
-#include <unordered_map>
 
 namespace tau::shora
 {
@@ -38,6 +38,8 @@ struct summary
     std::uint32_t cold = 0;
     std::uint32_t twice = 0;
 
+    bool operator==(const summary&) const = default;
+
     summary operator+(summary other) const
     {
         return {std::min(due, other.due), count + other.count, cold + other.cold, twice + other.twice};
@@ -56,20 +58,24 @@ struct dirty_set::implementation
         page value{};
         summary total;
         std::array<slot, 2> child{};
+        slot parent = 0;
+        slot collision = 0;
         slot prev = 0;
         slot next = 0;
         int height = 0;
     };
 
-    struct hash
-    {
-        std::size_t operator()(key id) const
-        {
-            return id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page_size;
-        }
-    };
+    // Fixed chains share the AVL slots. No allocation after admission,
+    // including when a replayed page is replaced for the first time.
+    std::vector<slot> buckets;
+    std::size_t live = 0;
+    bool replay = false;
 
-    std::optional<std::unordered_map<key, slot, hash>> replay;
+    slot& bucket(key id)
+    {
+        auto mixed = (id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page_size) * 0xbf58476d1ce4e5b9ULL;
+        return buckets[(mixed ^ (mixed >> 32)) & (buckets.size() - 1)];
+    }
 
     policy options;
     std::size_t capacity;
@@ -97,6 +103,7 @@ struct dirty_set::implementation
             errc::invalid,
             "empty write-back geometry"
         );
+        buckets.resize(std::bit_ceil(limit));
         nodes.reserve(limit + 1);
         nodes.emplace_back(); // empty subtree and sentinel for the LSN list
     }
@@ -130,24 +137,41 @@ struct dirty_set::implementation
         return p;
     }
 
-    slot lookup(key id) const
+    slot lookup(key id)
     {
-        if (replay)
-        {
-            const auto it = replay->find(id);
-            return it == replay->end() ? 0 : it->second;
-        }
-        auto i = root;
+        auto i = bucket(id);
         while (i && nodes[i].value.id != id)
         {
-            i = nodes[i].child[id > nodes[i].value.id];
+            i = nodes[i].collision;
         }
         return i;
+    }
+
+    void changed(slot i)
+    {
+        while (i)
+        {
+            auto& n = nodes[i];
+            auto total = nodes[n.child[0]].total + single(n.value) + nodes[n.child[1]].total;
+            if (total == n.total)
+            {
+                break;
+            }
+            n.total = total;
+            i = n.parent;
+        }
     }
 
     void refresh(slot i)
     {
         auto& n = nodes[i];
+        for (auto child : n.child)
+        {
+            if (child)
+            {
+                nodes[child].parent = i;
+            }
+        }
         const auto& left = nodes[n.child[0]];
         const auto& right = nodes[n.child[1]];
         n.total = left.total + single(n.value) + right.total;
@@ -173,10 +197,16 @@ struct dirty_set::implementation
     {
         if (replay)
         {
-            std::vector<entry> order(replay->begin(), replay->end());
-            replay.reset();
+            std::vector<entry> order;
+            order.reserve(live);
+            for (auto i = nodes[0].next; i; i = nodes[i].next)
+            {
+                order.emplace_back(nodes[i].value.id, i);
+            }
+            replay = false;
             std::ranges::sort(order);
             root = build(order);
+            nodes[root].parent = 0;
         }
     }
 
@@ -353,7 +383,7 @@ dirty_set::~dirty_set() = default;
 void dirty_set::begin_replay()
 {
     require(!size() && impl_->pins.empty(), errc::invalid, "dirty replay needs an empty table");
-    impl_->replay.emplace();
+    impl_->replay = true;
 }
 
 void dirty_set::finish_replay()
@@ -363,11 +393,12 @@ void dirty_set::finish_replay()
 
 std::size_t dirty_set::size() const
 {
-    if (impl_->replay)
-    {
-        return impl_->replay->size();
-    }
-    return impl_->nodes[impl_->root].total.count;
+    return impl_->live;
+}
+
+std::uint32_t dirty_set::slot_for(key id) const
+{
+    return impl_->lookup(id);
 }
 
 std::size_t dirty_set::hot_pages() const
@@ -398,12 +429,19 @@ std::optional<page> dirty_set::find(key id, std::uint64_t now_ms) const
     return impl_->snapshot(i, now_ms);
 }
 
-void dirty_set::write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::optional<std::uint64_t> first_ms)
+std::uint32_t dirty_set::write(
+    key id,
+    std::uint64_t lsn,
+    std::uint64_t now_ms,
+    std::optional<std::uint64_t> first_ms,
+    std::uint32_t hint
+)
 {
     auto& s = *impl_;
     require(id.ino && id.offset < INT64_MAX && !(id.offset % page_size), errc::invalid, "invalid dirty page");
     require(lsn && lsn >= s.latest, errc::invalid, "out of order dirty write");
-    auto i = s.lookup(id);
+    auto i = hint && hint < s.nodes.size() && s.nodes[hint].value.id == id ? hint : s.lookup(id);
+    const bool replacing = i != 0;
     page p{id, lsn, lsn, first_ms.value_or(now_ms), now_ms};
     if (i)
     {
@@ -435,31 +473,39 @@ void dirty_set::write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::opti
             i = static_cast<implementation::slot>(s.nodes.size());
             s.nodes.emplace_back();
         }
-        if (s.replay)
-        {
-            s.replay->emplace(id, i);
-        }
+        auto& head = s.bucket(id);
+        s.nodes[i].collision = head;
+        head = i;
+        ++s.live;
         s.pinned_count += covered;
     }
     s.append(i, lsn);
-    s.nodes[i].value = p;
-    if (!s.replay)
+    auto& old = s.nodes[i].value;
+    const bool changed = replacing && !s.replay && s.single(old) != s.single(p);
+    old = p;
+    if (!s.replay && !replacing)
     {
         s.root = s.edit(s.root, i, false);
+        s.nodes[s.root].parent = 0;
     }
+    else if (changed)
+    {
+        s.changed(i);
+    }
+    return i;
 }
 
-void dirty_set::restore(const page& value)
+std::uint32_t dirty_set::restore(const page& value)
 {
     auto& s = *impl_;
     require(value.user_lsn && value.user_lsn <= value.lsn && !s.lookup(value.id), errc::invalid, "bad dirty copy");
-    write(value.id, value.lsn, value.last_ms, value.first_ms);
-    const auto i = s.lookup(value.id);
+    const auto i = write(value.id, value.lsn, value.last_ms, value.first_ms);
     s.nodes[i].value = value;
     if (!s.replay)
     {
-        s.root = s.edit(s.root, i, false);
+        s.changed(i);
     }
+    return i;
 }
 
 bool dirty_set::carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn)
@@ -483,14 +529,19 @@ bool dirty_set::erase(key id, std::uint64_t source_lsn)
     }
     s.pinned_count -= pinned(id);
     s.unlink(i);
-    if (s.replay)
+    auto* link = &s.bucket(id);
+    while (*link != i)
     {
-        s.replay->erase(id);
+        link = &s.nodes[*link].collision;
     }
-    else
+    *link = s.nodes[i].collision;
+    --s.live;
+    if (!s.replay)
     {
         s.root = s.edit(s.root, i, true);
+        s.nodes[s.root].parent = 0;
     }
+    s.nodes[i].value = {};
     s.nodes[i].next = s.spare;
     s.spare = i;
     return true;

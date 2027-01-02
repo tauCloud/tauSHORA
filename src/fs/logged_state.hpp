@@ -389,6 +389,9 @@ struct logged_session::state
     std::uint64_t copies = 0, last_ms = 0;
     std::uint64_t capacity_slots = 0, capacity_pages = 0;
     std::unique_ptr<dirty_set> heat;
+    // Indexed only by a live heat slot. Install the iterator on every
+    // insertion, including replay. Erasing the slot retires it.
+    std::vector<decltype(inode::pages)::iterator> by_slot;
     bool pressure = false, busy = false;
     std::function<std::int64_t()> now;
     std::map<std::uint64_t, inode> nodes;
@@ -553,7 +556,13 @@ struct logged_session::state
         std::span<const std::uint8_t> payload = {}
     );
     void namespace_edit(transaction tx, items frame);
-    void content(transaction tx, items frame, std::span<byte_buffer> images, std::span<const std::uint8_t> payload);
+    void content(
+        transaction tx,
+        items frame,
+        std::span<byte_buffer> images,
+        std::span<const std::uint8_t> payload,
+        std::uint32_t slot = 0
+    );
     void admit(
         op type,
         items frame,
