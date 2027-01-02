@@ -319,6 +319,26 @@ struct member_repair_stats
     bool failing = false;
 };
 
+struct fragment_stats
+{
+    enum result : std::uint8_t
+    {
+        filled,
+        clean,
+        cancelled,
+        changed,
+        metadata,
+        addresses,
+        budget,
+        inflight,
+        error,
+        count
+    };
+
+    std::array<std::uint64_t, count> outcomes{};
+    std::uint64_t started = 0, metadata_pages = 0, metadata_splits = 0, address_splits = 0, budget_splits = 0;
+};
+
 // Counters of the read path (RFC 0023 8, S1-15). Member slots are in roster order.
 struct stripe_read_stats
 {
@@ -334,6 +354,7 @@ struct stripe_read_stats
     std::uint64_t inflight_bytes = 0;                            // outstanding demand and speculative read buffers
     std::uint64_t scan_refills = 0, overlapping_refills = 0;     // queued pairs, those issued during another pair
     std::uint64_t fragment_windows = 0, fragment_peak_bytes = 0; // logged file windows and peak shard payload
+    fragment_stats fragments{};
     std::array<member_repair_stats, 10> repairs{};
     std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
 };
@@ -1401,7 +1422,7 @@ private:
     void scan_budget(std::size_t extra) const;
     // The sequencer supplies the current physical reader for one short visit.
     using scan_visit = std::function<bool(const stripe_array&)>;
-    bool read_scan(
+    fragment_stats::result read_scan(
         const std::string& id,
         std::span<const scan_address> addresses,
         page_probe& probe,

@@ -1050,7 +1050,9 @@ bool logged_session::read_repair_pending() const
 
 stripe_read_stats logged_session::read_stats() const
 {
-    return state_->array->read_stats();
+    auto stats = state_->array->read_stats();
+    stats.fragments = state_->fragments;
+    return stats;
 }
 
 void logged_session::audit()

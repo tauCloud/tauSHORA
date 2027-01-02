@@ -15,6 +15,7 @@ from struct import pack, unpack_from
 import subprocess
 import tempfile
 from time import monotonic
+from unittest.mock import patch
 
 from shorafs import bind_log, mounted, require
 
@@ -79,11 +80,13 @@ def requests(job, size, rewritten):
             yield rng.choice(targets), PAGE, True
 
 
-def trial(binary, members, point, logs, data, dispatch, job, rewritten, control=False):
+def trial(binary, members, point, logs, data, dispatch, job, rewritten, control=False, cold=False):
     work = list(requests(job, len(data) // MIB, rewritten))
     options = [*logs, *FLAGS]
     if logs:
         options.append("--drain-log")
+    if cold:
+        options.extend(["--index-cache-pages", "16"])
     if control:
         options[options.index("--parallel-reads")] = "--no-parallel-reads"
     trace = bytearray()
@@ -123,6 +126,12 @@ def trial(binary, members, point, logs, data, dispatch, job, rewritten, control=
                         receive()
                 while pending:
                     receive()
+            if cold:
+                size = 112
+                cmd = (2 << 30) | (size << 16) | (ord("S") << 8) | 0xb8
+                reply = send(39, ino, pack("QIIQII", 0, 0, cmd, 0, 0, size))
+                counts = unpack_from("14Q", reply, 16)
+                require(counts[0] == counts[9] > 0, "incomplete windows in live status")
             elapsed = monotonic() - begin
             if job.startswith("writes"):
                 send(20, ino, pack("QII", 0, 0, 0))
@@ -157,6 +166,8 @@ def trial(binary, members, point, logs, data, dispatch, job, rewritten, control=
         trace = report.read_bytes()
     stats, = [json.loads(line) for line in trace.splitlines() if line.startswith(b"{")]
     require(not stats["request_read_errors"], "read errors")
+    if cold:
+        require(counts[10] == stats["fragment_metadata_pages"], "wrong live metadata count")
     side = sorted(latencies)[(99 * len(latencies) - 1) // 100] * 1000 if latencies else 0
     amount = len(work) if job == "random" else sum(n == MIB for _, n, _ in work)
     events = [line.decode() for line in trace.splitlines() if line.startswith(b"scan bytes=")
@@ -187,7 +198,8 @@ def unmount_during_scan(binary, members, logs, data):
         require(unpack_from("=iQ", reply, 4) == (0, pending) and reply[16:] == data[3 * MIB:4 * MIB],
                 "lost read during unmount")
     stats, = [json.loads(line) for line in trace.splitlines() if line.startswith(b"{")]
-    require(stats["fragment_windows"] == 1, "unmount missed the scan")
+    require(stats["fragment_started"] == stats["fragment_windows"] == stats["fragment_filled"] == 1,
+            "unmount missed the scan")
     print("PASS unmount during member scan", flush=True)
 
 
@@ -266,6 +278,17 @@ def exercise(args, root):
                     require(peak <= 512 * MIB, "scan budget exceeded")
                     if percent:
                         require(stats["stripe_member_reads"] < 12 * args.mib, "lost physical merging")
+    if args.dispatch:
+        # Retire the in-memory slot table before forcing a cold scan.
+        with patch.dict(os.environ, SHORAFS_TEST_FOLD="1"):
+            rewrite(binary, members, point, logs, data, order[:1], True)
+        stats, rate, _, _ = trial(binary, members, point, logs, data, True, "one", [], cold=True)
+        pages = stats["fragment_metadata_pages"]
+        require(pages > 1024 or args.mib == 128, "cold scan did not exercise metadata pressure")
+        require(stats["fragment_started"] == stats["fragment_filled"] > 0, "cold window abandoned")
+        require(stats["fragment_peak_bytes"] <= 512 * MIB, "cold scan exceeded its budget")
+        print(f"PASS cold scan, {pages} metadata pages, {stats['fragment_filled']} windows, {rate:.2f} MiB/s",
+              flush=True)
     call(binary / "shorafs", "check", "files", *logs, *members)
 
 

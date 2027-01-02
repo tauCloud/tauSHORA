@@ -7,6 +7,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <set>
 
 namespace tau::shora::test
 {
@@ -1045,6 +1046,144 @@ void during_fill(fixture& disk, std::function<void()> hint, const std::function<
     check(!stalled, "request waited for a member read");
 }
 
+// Many sorted packs on a folded tree. A single window needs more
+// than 1,024 cold pages even with only 32 turns.
+void cold_fragmented_scan()
+{
+    constexpr auto size = 192_MiB;
+    fixture disk(size, hc620_geometry, true);
+    std::mutex mutex;
+    auto expected = payload(0, size);
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        std::mt19937 rng(620); // NOLINT(bugprone-random-generator-seed) Repeatable placement.
+        for (unsigned turn = 1; turn <= 32; ++turn)
+        {
+            std::set<unsigned> offsets;
+            while (offsets.size() < 1024)
+            {
+                offsets.insert(rng() % (size / page));
+            }
+            for (auto i : offsets)
+            {
+                expected[i * page + 2] = static_cast<std::uint8_t>(turn);
+                fs.write(disk.ino, i * page, std::span(expected).subspan(i * page, page));
+            }
+            fs.sync();
+            while (fs.remap_pending())
+            {
+                fs.background_step(guard, 1, true);
+            }
+            check(fs.background_step(guard, fs.background_budget(), true).pages == offsets.size(), "split cold turn");
+        }
+        fs.close();
+    }
+    {
+        auto fs = disk.open({.suffix_pairs = 0});
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        while (fs.idle_fold_due() || fs.remap_pending())
+        {
+            fs.background_step(guard, 1);
+        }
+        fs.close();
+    }
+    const auto train = [&](session& fs)
+    {
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            check(!fs.prepare_read_hint(disk.ino, i * 1_MiB, 1_MiB), "early cold scan");
+        }
+        auto hint = fs.prepare_read_hint(disk.ino, 3_MiB, 1_MiB);
+        check(static_cast<bool>(hint), "missing cold scan");
+        return hint;
+    };
+    {
+        auto fs = disk.open({4, 16});
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        const auto hint = train(fs);
+        for (const auto& dev : disk.rig.metadata.simulated)
+        {
+            dev->before_read = [](auto, auto) { throw error(errc::io, "no metadata replica"); };
+        }
+        guard.unlock();
+        hint();
+        guard.lock();
+        for (const auto& dev : disk.rig.metadata.simulated)
+        {
+            dev->before_read = {};
+        }
+        const auto stats = fs.read_stats();
+        check(stats.fragments.outcomes[fragment_stats::error] == 1 && !stats.member_reads, "ignored metadata failure");
+    }
+    // Damage every index page on one member. Each batch has to take
+    // those pages from the other copies and still fill the window.
+    auto& media = *disk.rig.metadata.media[1];
+    const auto healthy = media.pages;
+    unsigned damaged = 0;
+    for (const auto& [slot, bytes] : healthy)
+    {
+        const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        if (text.find("tauSHORA-index-page") != std::string_view::npos)
+        {
+            media.corrupt(slot * page + 176);
+            ++damaged;
+        }
+    }
+    check(damaged > 1024, "missing index pages");
+    {
+        auto fs = disk.open({4, 16});
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        const auto hint = train(fs);
+        guard.unlock();
+        hint();
+        guard.lock();
+        check(fs.read_stats().fragments.outcomes[fragment_stats::filled] == 1, "gave up on a damaged replica");
+    }
+    media.pages = healthy;
+    auto fs = disk.open({4, 16});
+    fs.configure_scans({.target = size});
+    fs.enable_pipeline(mutex);
+    std::unique_lock guard(mutex);
+    const auto hint = train(fs);
+    std::atomic<unsigned> merged{};
+    for (const auto& dev : disk.rig.metadata.simulated)
+    {
+        dev->before_read = [&](auto, auto n)
+        {
+            if (n > page && !merged++)
+            {
+                throw error(errc::io, "failed metadata run");
+            }
+        };
+    }
+    guard.unlock();
+    hint();
+    guard.lock();
+    for (const auto& dev : disk.rig.metadata.simulated)
+    {
+        dev->before_read = {};
+    }
+    const auto stats = fs.read_stats();
+    check(
+        stats.fragments.metadata_pages > 1024 && stats.fragments.metadata_splits && merged > 1,
+        "cold index reads were not batched"
+    );
+    check(stats.fragments.outcomes[fragment_stats::filled] == 1, "gave up on metadata");
+    for (auto at = 3_MiB; at < size; at += 1_MiB)
+    {
+        check(
+            std::ranges::equal(fs.read(disk.ino, at, 1_MiB), std::span(expected).subspan(at, 1_MiB)),
+            "bad cold scan data"
+        );
+    }
+    check(fs.read_stats().member_reads == stats.member_reads, "incomplete cold scan");
+}
+
 void fragmented_scan()
 {
     constexpr auto size = 128_MiB;
@@ -1124,6 +1263,67 @@ void fragmented_scan()
         }
         return fs.prepare_read_hint(ino, 3_MiB, 1_MiB);
     };
+    // Even the sample cannot fit. Report the terminal condition once.
+    for (auto limits : {session::scan_limits{.addresses = 1}, session::scan_limits{.bytes = 64_MiB}})
+    {
+        auto fs = disk.open();
+        fs.configure_scans(limits);
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        auto window = train(fs);
+        guard.unlock();
+        window();
+        guard.lock();
+        const auto reason = limits.addresses == 1 ? fragment_stats::addresses : fragment_stats::budget;
+        const auto stats = fs.read_stats();
+        check(
+            stats.fragments.started == 1 && stats.fragments.outcomes[reason] == 1 && !stats.fragment_windows,
+            "wrong scan refusal"
+        );
+    }
+    // Force a planning overflow and a payload overflow separately.
+    // The retained prefix must still serve demand and train its successor.
+    for (const auto limits :
+         {session::scan_limits{.target = size, .addresses = 2048},
+          session::scan_limits{.target = size, .bytes = 128_MiB}})
+    {
+        auto fs = disk.open();
+        fs.configure_scans(limits);
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        auto window = train(fs);
+        check(static_cast<bool>(window), "missing limited scan");
+        guard.unlock();
+        window();
+        guard.lock();
+        const auto stats = fs.read_stats();
+        const auto& f = stats.fragments;
+        check(f.started == 1 && f.outcomes[fragment_stats::filled] == 1, "abandoned a smaller window");
+        check(
+            limits.bytes == 128_MiB ? f.budget_splits && !f.address_splits : f.address_splits && !f.budget_splits,
+            "wrong scan limit"
+        );
+        check(
+            stats.fragment_peak_bytes <= limits.bytes && stats.fragment_peak_bytes >= 8_MiB,
+            "invalid limited window"
+        );
+        for (auto at = 3_MiB; at < size; at += 1_MiB)
+        {
+            if (auto next = fs.prepare_read_hint(ino, at, 1_MiB))
+            {
+                guard.unlock();
+                next();
+                guard.lock();
+                break;
+            }
+            check(
+                std::ranges::equal(fs.read(ino, at, 1_MiB), std::span(expected).subspan(at, 1_MiB)),
+                "bad limited scan data"
+            );
+            check(fs.read_stats().member_reads == stats.member_reads, "gap between windows");
+        }
+        check(fs.read_stats().fragments.outcomes[fragment_stats::filled] == 2, "failed to resume a limited scan");
+    }
     {
         // The window spans more than ten checksum leaves. Restarting
         // at the first address on every miss cannot fit in four pages.
@@ -1160,8 +1360,12 @@ void fragmented_scan()
         {
             member->before_read = {};
         }
-        check(misses > 4 && misses < 32, "repeated a cold checksum walk");
         const auto stats = fs.read_stats();
+        check(
+            stats.fragments.metadata_pages > 4 && stats.fragments.metadata_pages < 32 && misses
+                && misses <= stats.fragments.metadata_pages,
+            "repeated a cold checksum walk"
+        );
         check(std::ranges::all_of(order, std::identity{}), "unordered member scan");
         check(
             stats.fragment_windows == 1 && stats.member_reads < 64 && !stats.inflight_bytes,
@@ -1219,7 +1423,11 @@ void fragmented_scan()
             lane->bad_shard = false;
         }
         const auto stats = fs.read_stats();
-        check(stats.member_reads == 4 && !stats.inflight_bytes, "scan ran on after a log refusal");
+        check(
+            stats.member_reads == 4 && !stats.inflight_bytes
+                && stats.fragments.outcomes[fragment_stats::cancelled] == 1,
+            "scan ran on after a log refusal"
+        );
         // The last shard of each transfer had a bad CRC.
         check((stats.prefetched + 4) * unit == stats.member_read_bytes, "corrupt scan admission");
         check(
@@ -1339,7 +1547,10 @@ void fragmented_scan()
             }
         );
         guard.lock();
-        check(fs.read_stats().member_reads == 4, "kept scanning past truncate");
+        check(
+            fs.read_stats().member_reads == 4 && fs.read_stats().fragments.outcomes[fragment_stats::changed] == 1,
+            "kept scanning past truncate"
+        );
         check(
             fs.read(ino, 3_MiB, page) == byte_buffer(page, 63) && fs.read(ino, 4_MiB, page) == byte_buffer(page)
                 && fs.read(ino, 6_MiB, page).empty(),
@@ -1660,6 +1871,7 @@ void logged_read_tests()
         installed_reuse();
         installed_model();
         fragmented_scan();
+        cold_fragmented_scan();
         intervals();
         overlays();
         checkpoint();

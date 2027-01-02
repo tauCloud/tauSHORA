@@ -55,6 +55,9 @@ struct logged_session::state::scan_job
 {
     std::once_flag once;
     std::atomic<bool> cancelled{};
+    std::unique_ptr<stripe_array::page_probe::batch> group;
+    std::size_t share = scan_bytes;
+    unsigned address_splits = 0, budget_splits = 0;
     using timing = std::pair<std::uint64_t, std::uint64_t>; // elapsed, thread CPU
     std::vector<timing> holds;
     timing probe{};
@@ -128,6 +131,17 @@ void logged_session::state::trim_scans()
     array->scan_budget(std::min(bytes, scan_limit));
 }
 
+void logged_session::configure_scans(scan_limits limits)
+{
+    require(
+        !state_->request_mutex && limits.bytes <= scan_bytes && limits.addresses <= max_addresses && limits.addresses
+            && limits.target <= 384_MiB && limits.target % 1_MiB == 0,
+        errc::invalid,
+        "invalid scan limits"
+    );
+    state_->limits = limits;
+}
+
 void logged_session::pause_scans(bool pause)
 {
     auto& s = *state_;
@@ -197,20 +211,32 @@ std::function<void()> logged_session::state::scan_hint(std::uint64_t ino, std::u
                 job->once,
                 [&]
                 {
-                    const bool success = fill_scan(s, *job);
+                    auto result = fill_scan(s, *job);
+                    const auto pages = job->group ? job->group->pages : 0;
+                    const auto splits = job->group ? job->group->splits : 0;
+                    job->group.reset();
                     const auto length = s.end - s.first;
                     {
                         const std::scoped_lock guard(*request_mutex);
                         const scan_job::sample elapsed{*job};
                         s.job.reset();
-                        if (!success || job->cancelled)
+                        if (job->cancelled)
+                        {
+                            result = fragment_stats::cancelled;
+                        }
+                        ++fragments.outcomes[result];
+                        fragments.metadata_pages += pages;
+                        fragments.metadata_splits += splits;
+                        fragments.address_splits += job->address_splits;
+                        fragments.budget_splits += job->budget_splits;
+                        if (result != fragment_stats::filled)
                         {
                             s.bytes = s.window = 0;
                             s.next_probe = s.high + 4_MiB;
                             trim_scans();
                         }
                     }
-                    job->report(length, success);
+                    job->report(length, result == fragment_stats::filled);
                 }
             );
         };
@@ -263,19 +289,30 @@ std::function<void()> logged_session::state::scan_hint(std::uint64_t ino, std::u
     }
     const auto other =
         std::ranges::any_of(scans, [&](const auto& t) { return &t != &s && (t.bytes || !t.job.expired()); });
-    const auto share = other ? scan_bytes / 2 : scan_bytes;
-    // Allow for half-live shards and the rounding at both ends of
-    // each pack. Stop doubling when the previous fill used half a share.
-    const auto target = s.bytes > share / 2 ? s.window : std::max<std::size_t>(64_MiB, 2 * s.window);
+    const auto share = other ? limits.bytes / 2 : limits.bytes;
+    // Save seeks on cold trees. Keep the gradual ramp on warm scans
+    // and when the last shard density predicts a tight fit.
+    auto target = 64_MiB;
+    if (s.bytes)
+    {
+        const auto fit = std::min(scan_limit, share) * s.window / s.bytes / 1_MiB * 1_MiB;
+        target = s.cold && fit >= 256_MiB ? 256_MiB : std::min({fit, 2 * s.window, 256_MiB});
+    }
+    if (limits.target)
+    {
+        target = limits.target;
+    }
     // A writer active across the last window competes for the same
     // drives. Limit wasted lookahead and the interval between replies.
     // Allow isolated log edits (including timestamp updates).
     const bool writing = s.bytes && space.visible - s.visible >= 8 && heat->size();
     s.visible = space.visible;
-    s.window = writing ? 64_MiB : std::min(share / 2, target);
+    s.window = writing ? 64_MiB : std::clamp<std::size_t>(target, 1_MiB, other ? 128_MiB : 384_MiB);
     s.first = s.bytes ? std::min(s.end, offset) : offset;
     s.end = std::min(bound, s.first + s.window);
     auto job = std::make_shared<scan_job>();
+    job->share = share;
+    ++fragments.started;
     s.job = job;
     if (trace_scans)
     {
@@ -287,129 +324,217 @@ std::function<void()> logged_session::state::scan_hint(std::uint64_t ino, std::u
     return join(job);
 }
 
-// Only offsets and generations survive a guard handoff. As with a point
-// hint, rewalk a cold path after fetching the missing page out of lock.
-bool logged_session::state::fill_scan(scan_stream& stream, scan_job& job)
+// Only offsets and generations survive a guard handoff. Rewalk each
+// unresolved slice from the current root after a batch of cold pages.
+fragment_stats::result logged_session::state::fill_scan(scan_stream& stream, scan_job& job)
 try
 {
     using probe = stripe_array::page_probe;
+    using result = fragment_stats;
     if (trace_scans)
     {
-        // One wave per address in the worst case, plus mapping,
-        // checksum and retry slices. No trace growth under the guard.
         job.holds.reserve(2 * max_addresses);
         job.holds.push_back(job.probe);
     }
-    const auto budget = available();
+    const auto available_bytes = std::min(available(), limits.bytes);
+    const auto budget = std::min(available_bytes, job.share);
     {
         const std::scoped_lock guard(*request_mutex);
         const scan_job::sample elapsed{job};
-        scan_limit = budget;
+        scan_limit = available_bytes;
         trim_scans();
-        if (budget < 128_MiB || job.cancelled)
+        if (available_bytes < 128_MiB || job.cancelled)
         {
-            return false;
+            return result::budget;
         }
-        stream.window = std::min(stream.window, budget / 2);
-        stream.end = std::min(stream.end, stream.first + stream.window);
     }
-    probe pages{loading};
+
+    job.group = std::make_unique<probe::batch>();
+    probe pages{loading, {}, job.group.get()};
     std::vector<stripe_array::scan_address> addresses;
-    addresses.reserve(max_addresses);
+    addresses.reserve(limits.addresses);
     const auto block = array->block_size();
     const auto unit = array->unit_ / block;
-    unsigned misses = 0;
-    unsigned breaks = 0;
-    std::uint64_t next = UINT64_MAX;
-    for (auto pos = stream.first; pos < stream.end && !job.cancelled;)
+    constexpr auto slice = 32_KiB;
+    constexpr auto chunk = 256_MiB;
+    // Slices may complete out of order. Count runs in file order.
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 1_MiB / page> sample{};
+    auto start = stream.first;
+    auto stop = start;
+    auto reason = result::metadata;
+    const auto append = [&](const inode& node, const shora_fs& fs, std::uint64_t pos, const shora_fs::extent& run)
     {
-        const auto before = addresses.size();
-        const auto stop = std::min(stream.end, pos + 32_KiB);
-        const auto prior = next;
-        const auto count = breaks;
-        try
+        // Take proof edges only on the first slice overlapping this run.
+        if (pos != stream.first && run.offset < pos)
         {
-            const std::scoped_lock guard(*request_mutex);
-            const scan_job::sample elapsed{job};
-            if (submitting || job.cancelled)
+            return;
+        }
+        const auto first = std::max(run.offset, pos);
+        const auto last = std::min(run.end(), stream.end);
+        const auto image = node.lower_image(first);
+        bool hole = false;
+        const auto edge = node.next_boundary(first, hole);
+        if ((hole && edge >= last)
+            || (image != node.pages.end() && image->first <= first && image->first + image->second.length >= last))
+        {
+            return;
+        }
+        if (first - stream.first < 1_MiB)
+        {
+            sample[(first - stream.first) / page] = {run.lba, run.lba + run.physical() / block};
+        }
+        const auto from = run.proof_lba(fs.sectors_);
+        const auto through = from + run.proof_bytes() / block;
+        for (auto lba = from - from % unit; lba < through; lba += unit)
+        {
+            if (addresses.size() == limits.addresses)
             {
-                return false;
+                reason = result::addresses;
+                return;
             }
-            inode clean{};
-            const auto& node = view(stream.ino, clean);
-            if (node.base_end < stream.end || node.info.size < stream.end)
+            addresses.emplace_back(lba, run.generation);
+        }
+    };
+    const auto collect = [&](std::span<const std::size_t> todo, std::vector<std::size_t>& retry)
+    {
+        for (auto i : todo)
+        {
+            const auto pos = start + i * slice;
+            const auto before = addresses.size();
+            try
             {
-                return false;
-            }
-            const auto& fs = physical(node);
-            const auto& item = fs.nodes_.at(stream.ino);
-            fs.visit_range(
-                item,
-                pos,
-                stop,
-                [&](const auto& run)
+                const std::scoped_lock guard(*request_mutex);
+                const scan_job::sample elapsed{job};
+                if (submitting || job.cancelled)
                 {
-                    // Count a run and its proof edges only on the first
-                    // slice it overlaps. Never retain a tree cursor.
-                    if (pos != stream.first && run.offset < pos)
-                    {
-                        return;
-                    }
-                    const auto first = std::max(run.offset, pos);
-                    const auto last = std::min(run.end(), stream.end);
-                    const auto image = node.lower_image(first);
-                    bool hole = false;
-                    const auto edge = node.next_boundary(first, hole);
-                    if ((hole && edge >= last)
-                        || (image != node.pages.end() && image->first <= first
-                            && image->first + image->second.length >= last))
-                    {
-                        return;
-                    }
-                    breaks += next != run.lba;
-                    next = run.lba + run.physical() / block;
-                    // Sliced mappings can still verify the original edges.
-                    const auto start = run.proof_lba(fs.sectors_);
-                    const auto through = start + run.proof_bytes() / block;
-                    for (auto lba = start - start % unit; lba < through; lba += unit)
-                    {
-                        require(addresses.size() < max_addresses, errc::resource, "scan mapping limit");
-                        addresses.emplace_back(lba, run.generation);
-                    }
-                },
-                &pages
-            );
-            if (stop >= stream.first + 1_MiB && breaks < 8)
-            {
-                return false;
+                    reason = result::changed;
+                    return false;
+                }
+                inode clean{};
+                const auto& node = view(stream.ino, clean);
+                if (node.base_end < stream.end || node.info.size < stream.end)
+                {
+                    reason = result::changed;
+                    return false;
+                }
+                const auto& fs = physical(node);
+                fs.visit_range(
+                    fs.nodes_.at(stream.ino),
+                    pos,
+                    std::min(stop, pos + slice),
+                    [&](const auto& run) { append(node, fs, pos, run); },
+                    &pages
+                );
+                if (reason == result::addresses)
+                {
+                    return false;
+                }
             }
-            pos = stop;
+            catch (const probe::miss&)
+            {
+                addresses.resize(before);
+                if (pos - stream.first < 1_MiB)
+                {
+                    std::fill_n(
+                        sample.begin() + i * (slice / page),
+                        slice / page,
+                        std::pair<std::uint64_t, std::uint64_t>{}
+                    );
+                }
+                retry.push_back(i);
+            }
         }
-        catch (const probe::miss&)
+        return true;
+    };
+
+    // Commit only whole chunks. Keep a sorted prefix to roll back to
+    // when a new chunk would exceed either planning or shard space.
+    auto width = 1_MiB;
+    auto end_limit = stream.end;
+    while (start < end_limit)
+    {
+        stop = std::min(end_limit, start + width);
+        const auto before = addresses.size();
+        reason = result::metadata;
+        if (job.group->walk((stop - start + slice - 1) / slice, job.cancelled, collect))
         {
-            addresses.resize(before);
-            next = prior;
-            breaks = count;
-            if (++misses > 1024)
+            if (start == stream.first)
             {
-                return false;
+                unsigned breaks = 0;
+                std::uint64_t next = UINT64_MAX;
+                for (const auto& [first, last] : sample)
+                {
+                    if (last)
+                    {
+                        breaks += next != first;
+                        next = last;
+                    }
+                }
+                if (breaks < 8)
+                {
+                    return result::clean;
+                }
             }
-            pages.pending->fetch();
+            auto tail = std::span(addresses).subspan(before);
+            std::ranges::sort(tail);
+            const auto unique = std::ranges::unique(tail).begin();
+            const auto prefix = std::span(addresses).first(before);
+            const auto end = std::remove_if(
+                tail.begin(),
+                unique,
+                [&](const auto& a) { return std::ranges::binary_search(prefix, a); }
+            );
+            addresses.resize(before + (end - tail.begin()));
+            if (addresses.size() <= budget / array->unit_)
+            {
+                std::ranges::sort(addresses);
+                start = stop;
+                width = end_limit < stream.end ? std::max(1_MiB, (end_limit - start) / (2 * 1_MiB) * 1_MiB)
+                                               : chunk - (start - stream.first) % chunk;
+                continue;
+            }
+            reason = result::budget;
+            ++job.budget_splits;
         }
+        else if (reason == result::addresses)
+        {
+            ++job.address_splits;
+        }
+        else
+        {
+            return reason;
+        }
+
+        addresses.resize(before);
+        job.group->fetched.clear();
+        if (start == stream.first)
+        {
+            return reason;
+        }
+        if (stop - start <= 1_MiB)
+        {
+            break;
+        }
+        end_limit = start + (stop - start - 1) / 1_MiB * 1_MiB;
+        width = std::max(1_MiB, (stop - start) / (2 * 1_MiB) * 1_MiB);
     }
-    if (job.cancelled)
-    {
-        return false;
-    }
-    std::ranges::sort(addresses);
-    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+
     const auto bytes = addresses.size() * array->unit_;
-    if (!bytes || bytes > budget)
+    if (!bytes)
     {
-        return false;
+        return result::clean;
+    }
+    {
+        const std::scoped_lock guard(*request_mutex);
+        const scan_job::sample elapsed{job};
+        stream.end = start;
+        stream.cold = job.group->pages != 0;
+        stream.window = start - stream.first;
+        stream.next_probe = stream.end;
+        stream.bytes = bytes;
+        trim_scans();
     }
     // Re-resolve on each slice and before every group of commands.
-    // The installer can replace the temporary reader at any handoff.
     const auto visit = [&](const stripe_array::scan_visit& fn)
     {
         const std::scoped_lock guard(*request_mutex);
@@ -424,25 +549,20 @@ try
         {
             return false;
         }
-        if (stream.bytes != bytes)
-        {
-            stream.bytes = bytes;
-            trim_scans();
-        }
         return fn(physical(node).array_);
     };
     return array->read_scan(config.volume, addresses, pages, job.cancelled, visit);
 }
 catch (const std::system_error&)
 {
-    return false;
+    return fragment_stats::error;
 }
 catch (const error&)
 {
-    return false;
+    return fragment_stats::error;
 }
 catch (const std::bad_alloc&)
 {
-    return false;
+    return fragment_stats::error;
 }
 } // namespace tau::shora

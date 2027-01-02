@@ -751,6 +751,20 @@ std::uint64_t number(std::string_view arg)
     return n;
 }
 
+void report_fragments(std::ostream& out, const fragment_stats& f)
+{
+    out << R"(,"fragment_started":)" << f.started << R"(,"fragment_metadata_pages":)" << f.metadata_pages
+        << R"(,"fragment_metadata_splits":)" << f.metadata_splits << R"(,"fragment_address_splits":)"
+        << f.address_splits << R"(,"fragment_budget_splits":)" << f.budget_splits;
+    static constexpr std::array
+        names{"filled", "clean", "cancelled", "changed", "metadata", "addresses", "budget", "inflight", "error"};
+    static_assert(names.size() == fragment_stats::count);
+    for (std::size_t i = 0; i < names.size(); ++i)
+    {
+        out << R"(,"fragment_)" << names[i] << R"(":)" << f.outcomes[i];
+    }
+}
+
 int client(int argc, char** argv)
 {
     using op = fs_control::operation;
@@ -805,7 +819,9 @@ int client(int argc, char** argv)
     int rc = tier ? ::ioctl(fd, fs_tier_ioctl, &snapshot) : ::ioctl(fd, fs_ioctl, &msg);
     int code = errno;
     fs_image_stats images;
+    fragment_stats fragments;
     const bool have_images = rc == 0 && !tier && msg.log.capacity && ::ioctl(fd, fs_image_ioctl, &images) == 0;
+    const bool have_fragments = rc == 0 && !tier && msg.log.capacity && ::ioctl(fd, fs_fragment_ioctl, &fragments) == 0;
     ::close(fd);
     if (rc < 0)
     {
@@ -839,6 +855,10 @@ int client(int argc, char** argv)
     if (have_images)
     {
         cli::report_images(std::cout, images);
+    }
+    if (have_fragments)
+    {
+        report_fragments(std::cout, fragments);
     }
     std::cout << "}\n";
     return 0;
@@ -1074,12 +1094,17 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
             {
                 if constexpr (State::logged)
                 {
-                    if (cmd == fs_image_ioctl && !(flags & FUSE_IOCTL_UNRESTRICTED))
+                    if ((cmd == fs_image_ioctl || cmd == fs_fragment_ioctl) && !(flags & FUSE_IOCTL_UNRESTRICTED))
                     {
                         const auto file = state.fs.stat(ino);
-                        if (size || out != sizeof(fs_image_stats) || !file || file->directory)
+                        if (size || out != _IOC_SIZE(cmd) || !file || file->directory)
                         {
                             return fuse_reply_err(req, EINVAL);
+                        }
+                        if (cmd == fs_fragment_ioctl)
+                        {
+                            const auto counters = state.fs.read_stats().fragments;
+                            return fuse_reply_ioctl(req, 0, &counters, sizeof(counters));
                         }
                         const auto images = state.fs.image_stats();
                         return fuse_reply_ioctl(req, 0, &images, sizeof(images));
@@ -2795,6 +2820,7 @@ int main(int argc, char** argv)
             {
                 report_reads(fs.read_stats());
             }
+            report_fragments(std::cerr, fs.read_stats().fragments);
             fs.report(std::cerr);
             std::cerr << "}\n";
             return 0;

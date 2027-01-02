@@ -1,5 +1,6 @@
 #pragma once
 
+#include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/fs/log_profile.hpp>
 
 #include <array>
@@ -62,6 +63,9 @@ struct fs_image_stats
 
 static_assert(sizeof(fs_image_stats) == 32);
 inline constexpr unsigned fs_image_ioctl = _IOR('S', 0xb7, fs_image_stats);
+
+static_assert(sizeof(fragment_stats) == 112);
+inline constexpr unsigned fs_fragment_ioctl = _IOR('S', 0xb8, fragment_stats);
 
 // Restricted ioctl on the mount root. Input data is the absolute path
 // within the volume. Output is raw bytes for read or newline-delimited

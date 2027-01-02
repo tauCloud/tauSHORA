@@ -234,6 +234,16 @@ private:
         std::span<const std::uint32_t> slots,
         const std::function<bool(std::size_t, replicas)>& visit
     );
+    static std::size_t read_page_runs(
+        io::engine& engine,
+        std::span<const std::shared_ptr<storage_device>> devices,
+        std::uint64_t base,
+        std::span<const std::uint32_t> slots,
+        const page_reader& visit,
+        std::size_t distance,
+        const installation& install,
+        const std::atomic<bool>* cancelled = nullptr
+    );
     static checkpoint_store select(
         std::vector<std::shared_ptr<storage_device>> devices,
         bool allow_writes,

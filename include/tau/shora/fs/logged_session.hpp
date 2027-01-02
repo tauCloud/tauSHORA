@@ -227,6 +227,15 @@ public:
     // Called under the request guard when a writer needs a retirement.
     void pause_scans(bool pause);
 
+    // Set before enabling the pipeline. A fixed target is useful for
+    // comparing layouts. Resource limits may only lower the defaults.
+    struct scan_limits
+    {
+        std::size_t target = 0, bytes = 512_MiB, addresses = 512_MiB / 4_KiB;
+    };
+
+    void configure_scans(scan_limits limits);
+
     // Check all native replicas and stripes, the base filesystem and
     // the committed log under the writer leases. Does not drain or sync.
     void audit();

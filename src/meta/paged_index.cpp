@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <numeric>
 #include <tuple>
 
 namespace tau::shora
@@ -471,6 +472,98 @@ void paged_index::page_read::fetch()
     );
 }
 
+// Keep unresolved probes across passes. A small LRU can evict even the
+// parent of a miss, so retain the raw replies until this group finishes.
+bool paged_index::page_probe::batch::walk(std::size_t count, const std::atomic<bool>& cancelled, const pass& visit)
+{
+    constexpr auto probes = 8 * limit;
+    missing.reserve(probes);
+    std::vector<std::size_t> todo(count);
+    std::vector<std::size_t> retry;
+    retry.reserve(probes);
+    bool isolated = false;
+    std::iota(todo.begin(), todo.end(), 0);
+    auto width = probes;
+    while (!todo.empty())
+    {
+        const auto n = std::min(width, todo.size());
+        retry.clear();
+        missing.clear();
+        if (cancelled || !visit(std::span(todo).last(n), retry) || cancelled)
+        {
+            return false;
+        }
+        todo.resize(todo.size() - n);
+        todo.insert(todo.end(), retry.begin(), retry.end());
+        if (retry.empty())
+        {
+            fetched.clear();
+            width = probes;
+            isolated = false;
+            continue;
+        }
+        std::ranges::sort(missing, {}, [](const auto& p) { return p.ref.slot; });
+        const auto same = [](const auto& a, const auto& b) { return a.ref.slot == b.ref.slot; };
+        missing.erase(std::unique(missing.begin(), missing.end(), same), missing.end());
+        if (fetched.size() + missing.size() > limit)
+        {
+            if (isolated)
+            {
+                return false;
+            }
+            ++splits;
+            width = std::max<std::size_t>(1, retry.size() / 2);
+            isolated = width == 1;
+            fetched.clear();
+            continue;
+        }
+        width = retry.size();
+        fetch(cancelled);
+    }
+    return true;
+}
+
+void paged_index::page_probe::batch::fetch(const std::atomic<bool>& cancelled)
+{
+    std::vector<std::uint32_t> slots;
+    slots.reserve(missing.size());
+    for (const auto& page : missing)
+    {
+        slots.push_back(page.ref.slot);
+    }
+    pages += slots.size();
+    checkpoint_store::read_page_runs(
+        engine,
+        devices,
+        base,
+        slots,
+        [&](std::size_t i, std::uint32_t, std::span<const std::uint8_t> bytes)
+        {
+            const auto& ref = missing[i].ref;
+            if (!bytes.empty() && crc32c(bytes) == ref.checksum)
+            {
+                fetched[ref].assign(bytes.begin(), bytes.end());
+            }
+        },
+        1_MiB / page_size, // Crossing any gap within one run costs less than a seek.
+        {},
+        &cancelled
+    );
+    for (const auto& page : missing)
+    {
+        if (!cancelled && !fetched.contains(page.ref))
+        {
+            page_read retry{
+                page,
+                checkpoint_store::media_size + base + std::uint64_t{page.ref.slot} * page_size,
+                devices
+            };
+            retry.fetch();
+            fetched.emplace(page.ref, std::move(retry.bytes));
+        }
+    }
+}
+
 const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
     const page_ref& r,
     std::uint8_t level,
@@ -496,7 +589,24 @@ const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
             return it->node;
         }
     }
-    if (probe)
+    if (probe && probe->group)
+    {
+        auto& group = *probe->group;
+        if (group.devices.empty())
+        {
+            group.devices = store_.current_devices();
+        }
+        const auto it = group.fetched.find(r);
+        if (it == group.fetched.end() || group.base != offset_)
+        {
+            group.base = offset_;
+            group.missing.push_back({r, level, prefix});
+            throw page_probe::miss{};
+        }
+        ++reads_;
+        remember(r, decode(it->second, r, level, prefix));
+    }
+    else if (probe)
     {
         const auto offset = checkpoint_store::media_size + offset_ + std::uint64_t{r.slot} * page_size;
         const auto matches = [&](const std::shared_ptr<page_read>& p)

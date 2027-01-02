@@ -340,6 +340,24 @@ private:
         using table = std::array<std::weak_ptr<page_read>, 128>;
         table& loading;
         std::shared_ptr<page_read> pending{};
+
+        // One arena per walk. Never keep a reader, cache entry or pin.
+        struct batch
+        {
+            static constexpr std::size_t limit = 1024;
+            std::uint64_t base = 0;
+            std::vector<std::shared_ptr<storage_device>> devices;
+            io::engine engine;
+            std::vector<page_visit> missing;
+            std::map<page_ref, byte_buffer> fetched;
+            std::uint64_t pages = 0, splits = 0;
+
+            using pass = std::function<bool(std::span<const std::size_t>, std::vector<std::size_t>&)>;
+            bool walk(std::size_t count, const std::atomic<bool>& cancelled, const pass& visit);
+            void fetch(const std::atomic<bool>& cancelled);
+        };
+
+        batch* group = nullptr;
     };
 
     // One read-only shoraFS walk under a volume lease. A first descent

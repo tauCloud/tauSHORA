@@ -538,18 +538,21 @@ struct logged_session::state
     {
         std::uint64_t ino = 0, high = 0, step = 0, used = 0;
         std::uint32_t recent = 0;
+        bool cold = false;
         std::uint64_t first = 0, end = 0, next_probe = 0, visible = 0;
         std::size_t window = 0, bytes = 0;
         std::weak_ptr<scan_job> job{};
     };
 
     std::array<scan_stream, 2> scans{};
+    scan_limits limits{};
+    fragment_stats fragments{};
     std::uint64_t scan_tick = 0;
     std::size_t scan_limit = 0;
     bool scans_paused = false;
     void trim_scans();
     std::function<void()> scan_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length);
-    bool fill_scan(scan_stream& stream, scan_job& job);
+    fragment_stats::result fill_scan(scan_stream& stream, scan_job& job);
     std::function<void()> hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe* probe) const;
     void fill_hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe& pages) const;
     byte_buffer read(const inode& node, std::uint64_t offset, std::size_t length) const;

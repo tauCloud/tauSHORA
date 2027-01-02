@@ -13,7 +13,7 @@ void stripe_array::scan_budget(std::size_t extra) const
     }
 }
 
-bool stripe_array::read_scan(
+fragment_stats::result stripe_array::read_scan(
     const std::string& id,
     std::span<const scan_address> addresses,
     page_probe& probe,
@@ -39,67 +39,72 @@ bool stripe_array::read_scan(
     };
     std::vector<shard> shards;
     shards.reserve(addresses.size());
-    // Save only complete keys, physical positions and checksums. A cold
-    // page can replace the reader. Retry just the unconsumed address.
-    auto rest = addresses;
-    const auto map = [&](const stripe_array& source)
+    // Resolve each address against the current reader. Retry only
+    // the missing paths after fetching their pages together.
+    bool changed = false;
+    const auto resolve = [&](std::span<const std::size_t> todo, std::vector<std::size_t>& retry)
     {
-        const std::shared_lock state(source.sync_->state);
-        source.require_live();
-        if (!usable())
+        const auto map = [&](const stripe_array& source)
         {
-            return false;
-        }
-        const auto& zones = source.volume(id);
-        std::uint64_t logical = UINT64_MAX;
-        zone_mapping zone;
-        for (unsigned n = 0; n < 8 && !rest.empty(); ++n, rest = rest.subspan(1))
-        {
-            const auto [lba, generation] = rest.front();
-            if (lba / zone_blocks() != logical)
+            const std::shared_lock state(source.sync_->state);
+            source.require_live();
+            if (!usable())
             {
-                logical = lba / zone_blocks();
-                if (logical >= zones.size())
+                return false;
+            }
+            const auto& zones = source.volume(id);
+            std::uint64_t logical = UINT64_MAX;
+            zone_mapping zone;
+            for (auto i : todo.first(std::min<std::size_t>(8, todo.size())))
+            {
+                const auto [lba, generation] = addresses[i];
+                if (lba / zone_blocks() != logical)
                 {
-                    return false;
+                    logical = lba / zone_blocks();
+                    if (logical >= zones.size())
+                    {
+                        return false;
+                    }
+                    zone = source.snapshot(zones[logical]);
                 }
-                zone = source.snapshot(zones[logical]);
+                const auto pos = (lba % zone_blocks()) * geometry_.block_size;
+                const auto stripe = pos / width;
+                if (generation != zone.generation || stripe >= stripe_count(zone))
+                {
+                    continue;
+                }
+                const auto d = static_cast<std::uint32_t>((pos % width) / unit_);
+                const auto m = physical_slot(stripe, d);
+                try
+                {
+                    const auto sums = source.stripe_checksums(zone, stripe, &probe);
+                    if (sums[m] == sums[m + pairs])
+                    {
+                        const read_state::key key{zone.logical, zone.band, d, generation, stripe};
+                        shards.push_back({key, m, sums[m], zone.band * band_bytes + stripe * unit_, logical});
+                    }
+                }
+                catch (const page_probe::miss&)
+                {
+                    retry.push_back(i);
+                }
             }
-            const auto pos = (lba % zone_blocks()) * geometry_.block_size;
-            const auto stripe = pos / width;
-            if (generation != zone.generation || stripe >= stripe_count(zone))
+            return true;
+        };
+        while (!todo.empty())
+        {
+            if (!visit(map))
             {
-                continue;
+                changed = true;
+                return false;
             }
-            const auto d = static_cast<std::uint32_t>((pos % width) / unit_);
-            const auto m = physical_slot(stripe, d);
-            const auto sums = source.stripe_checksums(zone, stripe, &probe);
-            if (sums[m] == sums[m + pairs])
-            {
-                const read_state::key key{zone.logical, zone.band, d, generation, stripe};
-                shards.push_back({key, m, sums[m], zone.band * band_bytes + stripe * unit_, logical});
-            }
+            todo = todo.subspan(std::min<std::size_t>(8, todo.size()));
         }
         return true;
     };
-    unsigned misses = 0;
-    while (!rest.empty())
+    if (!probe.group->walk(addresses.size(), cancelled, resolve))
     {
-        try
-        {
-            if (cancelled || !visit(map))
-            {
-                return false;
-            }
-        }
-        catch (const page_probe::miss&)
-        {
-            if (cancelled || ++misses > 1024)
-            {
-                return false;
-            }
-            probe.pending->fetch();
-        }
+        return changed ? fragment_stats::changed : fragment_stats::metadata;
     }
 
     // Help retire the previous window before checking shared edges.
@@ -158,7 +163,7 @@ bool stripe_array::read_scan(
         }
         if (!bytes)
         {
-            return true;
+            return fragment_stats::filled;
         }
         // A piece never crosses a physical band. Sealed stripes are
         // immutable within a generation. Revalidate each piece against
@@ -198,11 +203,11 @@ bool stripe_array::read_scan(
         };
         if (!visit(pin))
         {
-            return false;
+            return fragment_stats::changed;
         }
         if (!reads.charge(bytes))
         {
-            return false;
+            return fragment_stats::inflight;
         }
 
         struct wave
@@ -264,6 +269,6 @@ bool stripe_array::read_scan(
             }
         }
     }
-    return false;
+    return fragment_stats::cancelled;
 }
 } // namespace tau::shora

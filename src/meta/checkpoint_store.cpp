@@ -1600,7 +1600,20 @@ std::size_t checkpoint_store::read_pages(
     const page_reader& visit
 )
 {
-    const auto devices = current_devices();
+    return read_page_runs(io(), current_devices(), base, slots, visit, merge_distance(*this, base, slots), install_);
+}
+
+std::size_t checkpoint_store::read_page_runs(
+    io::engine& engine,
+    std::span<const std::shared_ptr<storage_device>> devices,
+    std::uint64_t base,
+    std::span<const std::uint32_t> slots,
+    const page_reader& visit,
+    std::size_t distance,
+    const installation& install,
+    const std::atomic<bool>* cancelled
+)
+{
     std::vector<std::uint32_t> present;
     for (std::uint32_t i = 0; i < devices.size(); ++i)
     {
@@ -1618,14 +1631,12 @@ std::size_t checkpoint_store::read_pages(
         io::buffer bytes;
     };
 
-    auto& engine = io();
-    const auto distance = merge_distance(*this, base, slots);
     std::size_t next = 0;
     std::size_t turn = 0;
     std::size_t pages = 0;
-    while (next < slots.size())
+    while (next < slots.size() && (!cancelled || !*cancelled))
     {
-        install_.check();
+        install.check();
         std::vector<run> runs;
         io::batch batch(engine);
         std::size_t remaining = 4_MiB / page_size;

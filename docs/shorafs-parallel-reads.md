@@ -186,16 +186,27 @@ inode, request size and file position. Aligned requests of 128 KiB to
 1 MiB must advance and cover four of the last eight positions or 12
 of 32. Sample 1 MiB for at least eight physical runs. Long extents
 keep the native window. Fragmented scans start at 64 MiB and double
-up to 256 MiB while the previous shard set fits half the share.
-Two active streams target at most 128 MiB each. With dirty pages
+up to 256 MiB. After a cold mapping walk, grow directly to 256 MiB
+if that fits at the last window's ratio of logical bytes to shard
+bytes. Limit growth to the estimated fit. Two active streams target
+at most 128 MiB each and split the shard allowance. With dirty pages
 and at least eight new edits since the last window, use 64 MiB
 to limit lookahead and time to the next reply.
 
 Probe one extent first. Count runs while walking 32 KiB per request
 guard acquisition. Deduplicate whole shards including proof edges.
 Collect checksums for up to eight sorted addresses per acquisition.
-A miss fetches outside the guard and retries only that mapping slice
-or checksum address. Carry no reader pointers or pins across retries.
+Collect misses across slices, sort by slot and fetch unique pages
+outside the guard in runs up to 1 MiB, at most 4 MiB per batch.
+Retry failed reads or bad CRCs through the normal replica path.
+Rewalk only unresolved slices or addresses from the current root.
+Verify the page reference, incarnation and tree path before admission.
+Carry no reader pointers or pins across retries.
+
+Hold up to 1,024 raw pages per fill. Split the unresolved work when
+it would overflow this buffer, even if the decoded cache is tiny.
+When addresses or shard bytes overflow, retain the accepted prefix
+and bisect the rest to MiB precision. Resume at the actual end.
 Sort by member and offset, balance short runs across copies and split
 long ones once. Issue up to 2 MiB per drive per batch within a band.
 
@@ -215,8 +226,72 @@ per lock acquisition and frees them outside the lock. Add the native
 LRU (64 MiB default), up to 8 MiB per four-drive batch charged to the existing
 in-flight limit, and planning space. Each job holds at most 131,072
 address pairs (2 MiB), plus shard and command tables and one pin per drive.
-`--path-stats` reports `fragment_windows` and `fragment_peak_bytes`
-(largest planned shard set, including cache hits).
+`--path-stats` reports `fragment_windows` (entered data phase) and
+`fragment_peak_bytes` (largest planned shard set, including cache hits).
+
+Logged mount shutdown and `shorafs cache stats FILE` report session totals.
+Compare `fragment_started` with `fragment_filled` (finished issuing
+the plan). Demand still verifies the current data and handles any
+missing or damaged shards. Other outcomes use the same prefix and
+the suffixes `clean`, `cancelled`, `changed` (reader or file state),
+`metadata`, `addresses`, `budget`, `inflight` and `error`.
+`fragment_metadata_pages` counts requested pages after deduplication.
+`fragment_metadata_splits`, `fragment_address_splits` and
+`fragment_budget_splits` count reductions, including successful retries.
+
+### Installed turns with a cold index
+
+With benchmarks enabled, build `xmake -P . -j 3 shora_fs_scan_turns`
+and run `"$bin/shora_fs_scan_turns"`. The [fixture](../benchmarks/shorafs-scan-turns.cpp)
+writes 2 GiB on four simulated RAID10 members with 64 KiB units.
+Each turn installs 1,024 distinct random 4 KiB pages in offset order
+(seed 620). This averages 32 pages per turn per 64 MiB, matching
+16,384 pages per turn on 32 GiB. At each milestone drain the log,
+fold the in-memory suffix and reopen with 8,192 decoded file pages
+and 512 checksum pages, one sixteenth of the defaults.
+
+The fixture checks every 1 MiB reply in order. Count both metadata
+and data reads and model each member using [HC620 service](../benchmarks/log-timing.hpp).
+Overlap members within each phase, synchronizing at changes of region
+and after each hint and demand. Rates omit CPU, reopen, FUSE and
+concurrent traffic. The packet test below exercises queued requests.
+
+Before batching, all 30 abandoned windows stopped at the 1,025th
+mapping miss. The independent checksum limit did not fire. With
+`--cold` (1,024 decoded file pages) at 305 turns, 194 consecutive
+failed probes deferred the first fill from 3 to 779 MiB. The 4 MiB
+retry interval amplified the effect of the per-window cutoff. The
+smaller cache gave 14 fills in 214 attempts before the change and
+9 in 9 after, with the first at 3 MiB. Throughput rose from 2.06
+to 9.00 MiB/s and amplification from 2.32 to 5.66.
+
+Before → after, with the proportional caches. Windows are starts,
+completed fills and abandoned attempts. Amplification divides bytes
+read across all members by bytes delivered.
+
+| Turns | Windows | Commands | KiB/command | Amplification | MiB/s |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 10/10/0 → 10/10/0 | 3033 → 3033 | 826.58 → 826.58 | 1.20 → 1.20 | 243.55 → 243.55 |
+| 200 | 12/11/1 → 9/9/0 | 10289 → 5778 | 286.17 → 608.25 | 1.40 → 1.68 | 69.62 → 113.76 |
+| 277 | 21/15/6 → 9/9/0 | 22236 → 8194 | 152.60 → 539.54 | 1.62 → 2.11 | 31.20 → 78.63 |
+| 305 | 25/17/8 → 9/9/0 | 27561 → 8978 | 129.67 → 525.55 | 1.70 → 2.25 | 24.98 → 71.85 |
+| 400 | 38/23/15 → 9/9/0 | 46341 → 15490 | 90.94 → 378.43 | 2.01 → 2.80 | 14.94 → 38.95 |
+
+At 305 turns, starting immediately at a fixed target gives the following rates.
+
+| Target MiB | Peak shard MiB | Data commands | Metadata commands | MiB/s |
+|---:|---:|---:|---:|---:|
+| 64 | 120.62 | 19233 | 4238 | 30.22 |
+| 128 | 223.00 | 11029 | 3205 | 48.44 |
+| 256 | 427.88 | 6146 | 2318 | 76.38 |
+| 384 | 511.94 | 5541 | 8192 | 43.23 |
+
+The 384 MiB target hit the shard budget. It saved 605 data commands
+over 256 MiB but issued 5,874 extra metadata commands. Starting at
+64 MiB keeps the first fill short. Jumping to 256 MiB after that
+first cold walk improved the 305-turn rate from 65.99 MiB/s with
+doubling to 71.85 MiB/s. At 400 turns, doubling was faster at 41.48
+versus 38.95 MiB/s. Bridging metadata gaps trades more bytes for fewer seeks.
 
 ### Pack count and disk time
 
