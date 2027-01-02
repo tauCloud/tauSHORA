@@ -233,6 +233,11 @@ struct logged_session::state
     std::uint64_t reference_tail = 0, reference_depth = 0;
     std::uint64_t pending_pages = 0;
     std::uint64_t stream_ino = 0, stream_end = 0;
+    // Volatile high water for direct overwrites. Only forward progress
+    // over dirty data renews the lease on the next part of the file.
+    std::uint64_t rewrite_ino = 0, rewrite_end = 0, rewrite_until = 0;
+    static constexpr auto reorder_bytes = 16_MiB;
+    bool covering(std::uint64_t stamp) const;
     std::mutex* request_mutex = nullptr;
     void (*handoff)() = nullptr;
     mutable std::condition_variable_any submitted;
@@ -434,7 +439,7 @@ struct logged_session::state
     std::uint64_t commit_wait_ms(std::uint64_t stamp) const;
     std::uint64_t wait_ms(const dirty_set::request& turn, std::size_t cold_pages = 0) const;
     // A summary can trigger a batch whose prefix cannot fund its copies.
-    std::uint64_t idle_ms = 0, blocked_at = 0, retry_ms = 0;
+    std::uint64_t idle_ms = 0, blocked_at = 0, retry_ms = 0, blocked_until = 0;
     bool blocked_cleaning = false, blocked_sweep = false;
     dirty_set::pack select(std::size_t budget, bool force, bool trial = false);
     drain_result drain(

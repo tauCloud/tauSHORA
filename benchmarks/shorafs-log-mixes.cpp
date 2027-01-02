@@ -4,6 +4,7 @@
 #include "../tests/support/v9.hpp"
 #include "log-timing.hpp"
 
+#include <cstdlib>
 #include <ctime>
 #include <future>
 #include <numeric>
@@ -24,12 +25,12 @@ double ms(timer::time_point start)
     return std::chrono::duration<double, std::milli>(timer::now() - start).count();
 }
 
-v9_rig seed(std::uint64_t bytes = size)
+v9_rig seed(std::uint64_t bytes = size, unsigned arena = 393216, unsigned zones = hc620_logical)
 {
-    v9_rig rig({raid_layout::raid10, 4});
-    auto array = rig.create();
+    v9_rig rig({raid_layout::raid10, 4}, zones + 4);
+    auto array = rig.create(zones);
     array->create_volume("files", 130);
-    shora_fs fs(*array, "files", shora_fs::mode::format, 393216, 3);
+    shora_fs fs(*array, "files", shora_fs::mode::format, arena, 3);
     fs.create("random");
     fs.create("append");
     const byte_buffer chunk(1_MiB);
@@ -213,6 +214,99 @@ void measure(const v9_rig& image, std::string_view mix, std::size_t pages)
               << " meta=" << static_cast<double>(io.metadata_write_bytes) / static_cast<double>(4 * page * installed)
               << '\n'
               << std::flush;
+}
+
+// Isolate service after the last write. Age the burst over 15 seconds
+// with the worker parked. Two of eight lanes share a random sequence.
+void burst(std::string_view mix, unsigned count)
+{
+    check(count && count <= 510 * 1819, "burst must fit in a 4 GiB log");
+    fixture disk(seed(size, 1048576, 130));
+    const auto now = [&] { return static_cast<std::int64_t>(disk.clock->now()); };
+    logged_session fs(disk.members, "files", disk.logs, mode::writable, {}, now);
+    std::unique_lock guard(disk.mutex);
+    disk.prepare(fs, guard);
+    const auto begin = disk.clock->sync();
+    load work;
+    const byte_buffer image(page);
+    std::uint64_t previous = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        disk.clock->wait_until(begin + i * 15'000'000'000ULL / count);
+        if (mix == "burst")
+        {
+            if (i % 8 != 1)
+            {
+                previous = work.generator() % (size / page);
+            }
+            fs.write(2, previous * page, image);
+        }
+        else
+        {
+            work.write(fs, "4k");
+        }
+    }
+    fs.sync();
+    const auto start = disk.clock->sync();
+    const auto before = fs.stats();
+    std::cout << mix << " frames=" << count << " dirty=" << before.dirty_bytes / page
+              << " retained=" << before.retained_bytes / page << " room=" << fs.write_room() << '\n'
+              << std::flush;
+    std::uint64_t turns = 0;
+    std::uint64_t small = 0;
+    std::uint64_t wide = 0;
+    std::uint64_t copies = 0;
+    std::uint64_t placed = 0;
+    std::uint64_t idle = 0;
+    if (mix == "serial")
+    {
+        // One drain can issue thousands of checkpoints. Discard the
+        // fault injector's strings between barriers, as between turns.
+        disk.rig.metadata.simulated.front()->before_barrier = [scheduler = disk.rig.metadata.scheduler]
+        {
+            const std::scoped_lock lock(scheduler->mutex);
+            scheduler->trace.clear();
+        };
+        const auto step = fs.drain();
+        turns = step.edits;
+        placed = step.pages;
+    }
+    else
+    {
+        const bool force = mix == "unmount";
+        while (fs.stats().visible != fs.stats().applied)
+        {
+            const auto delay = force ? 0 : fs.service_delay_ms();
+            check(delay < 2000000, "no next deadline");
+            idle += delay;
+            disk.clock->wait_until(disk.clock->sync() + delay * 1000000);
+            disk.rig.metadata.scheduler->trace.clear();
+            const auto at = disk.clock->sync();
+            const auto space = fs.stats();
+            const auto* reason = force ? "unmount" : fs.turn_reason();
+            const auto step = fs.background_step(guard, fs.background_budget(), force);
+            if (std::getenv("SHORA_LOG_TRACE"))
+            {
+                std::cout << "turn=" << turns << " reason=" << (step.fold ? "fold" : reason) << " wait_ms=" << delay
+                          << " ms=" << (disk.clock->sync() - at) / 1000000
+                          << " frames=" << fs.stats().applied - space.applied << " pages=" << step.pages
+                          << " copies=" << step.carried << " hot=" << space.retained_bytes / page << '\n';
+            }
+            check(step.edits || step.fold || fs.service_delay_ms(), "no progress");
+            turns += step.edits;
+            small += step.edits && step.pages <= 64;
+            wide += step.pages > 4096;
+            placed += step.pages;
+            copies += step.carried;
+        }
+    }
+    check(placed * page == before.dirty_bytes, "wrong scatter count");
+    std::cout << mix << " turns=" << turns;
+    if (mix != "serial")
+    {
+        std::cout << " small=" << small << " wide=" << wide << " copies=" << copies << " idle_ms=" << idle;
+    }
+    std::cout << " model_ms=" << (disk.clock->sync() - start) / 1000000 << '\n';
 }
 
 // Use the same request mutex, off-lock device work and queued direct
@@ -427,9 +521,14 @@ try
         detach();
         return 0;
     }
-    const auto image = seed();
     const auto count = argc > 2 ? static_cast<unsigned>(std::stoul(argv[2])) : 131072U;
     const std::string_view command = argc > 1 ? argv[1] : "all";
+    if (command == "burst" || command == "single" || command == "serial" || command == "unmount")
+    {
+        burst(command, argc > 2 ? count : command == "burst" ? 645000 : command == "single" ? 580000 : 786432);
+        return 0;
+    }
+    const auto image = seed();
     if (command == "profile" || command == "fold")
     {
         profile(image, argc > 2 ? count : 73, command == "fold");

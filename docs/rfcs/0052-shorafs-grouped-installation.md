@@ -97,8 +97,10 @@ and switching the namespace. Stop at other namespace or range edits.
 A short prefix beginning with a create and its first inline append
 can also group fresh files under the ordinary 1,024-frame limit.
 Require the conservative index fit for that prefix.
-Keep recovery, carry, orphan, inline append burst and mixed-reference
-limits. Above 4,096 pages allow one extra page per free overwrite
+Keep recovery, carry, orphan and inline append burst limits. A direct
+overwrite stream can leave a prefix of inline overwrites on the same
+inode. Group that prefix even with very few survivors. Stop before
+the references. Above 4,096 pages allow one extra page per free overwrite
 credit. Take the minimum of free frames after copies, data pages after
 reserves and free slots divided by 25. Respect the ring, zone, native
 queue, buffer and checksum bounds. Grouping never funds admission.
@@ -123,7 +125,8 @@ I/O. Without a queued dependency commit the outstanding log suffix,
 leave the floor and discard the entire session. A certificate may have
 won the race. Recovery selects the root and rechecks any unreleased
 pack. Finish queued dependencies, certificate fanout and floor updates
-once started. Explicit drain never interrupts. No device deadline.
+once started. Explicit drain at unmount forces grouped worker turns
+until the suffix is empty. It never interrupts. No device deadline.
 
 Use version 3 in heads, frames and the geometry tag. Insert u32 3
 after the binding sequence and before alignment. Bound filesystem

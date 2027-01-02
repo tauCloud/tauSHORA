@@ -4,13 +4,17 @@
 #include "../common/scrub_json.hpp"
 #include "request_stats.hpp"
 
+#include <cstdlib>
 #include <ctime>
+#include <iostream>
 #include <ranges>
 
 namespace tau::shora::cli
 {
 namespace
 {
+const bool trace_log = std::getenv("SHORA_LOG_TRACE") != nullptr;
+
 std::uint64_t worker_cpu_ns()
 {
     timespec t{};
@@ -306,6 +310,33 @@ void logged_mount::account(const logged_session::drain_result& result)
     copies_ += result.carried;
 }
 
+void logged_mount::record_turn(
+    logged_session::drain_result& result,
+    std::uint64_t start,
+    std::uint64_t cpu,
+    const char* reason
+)
+{
+    const auto end = monotonic_ns();
+    result.timing.end(end);
+    if (last_turn_)
+    {
+        profile_.gap.add(start - last_turn_);
+    }
+    last_turn_ = end;
+    profile_.add(result.timing, end - start, worker_cpu_ns() - cpu, result.pages);
+    account(result);
+    if (trace_log)
+    {
+        const auto space = session_.stats();
+        std::cerr << "log turn reason=" << reason << " pages=" << result.pages << " copies=" << result.carried
+                  << " retries=" << result.refusals << " dirty=" << space.dirty_bytes / 4_KiB
+                  << " hot=" << space.retained_bytes / 4_KiB << " pending=" << space.visible - space.applied
+                  << " append=" << space.free_pages << " frames=" << space.free_frames << " slots=" << space.free_slots
+                  << " ns=" << end - start << '\n';
+    }
+}
+
 void logged_mount::collect_batch()
 {
     if (serving_)
@@ -339,7 +370,30 @@ void logged_mount::finish(bool drain)
         sync();
         if (drain)
         {
-            account(session_.drain());
+            // The worker has joined. Use its exact grouped trial and
+            // verified floor release, without pacing or heat deferral.
+            std::unique_lock lock(mutex_);
+            auto report = monotonic_ns();
+            for (;;)
+            {
+                const auto s = session_.stats();
+                if (s.applied == s.visible && !session_.remap_pending())
+                {
+                    break;
+                }
+                const auto cpu = worker_cpu_ns();
+                const auto start = monotonic_ns();
+                auto step = session_.background_step(lock, session_.background_budget(), true, {}, {}, start);
+                require(step.edits || step.remap || step.fold, errc::io, "log drain made no progress");
+                record_turn(step, start, cpu, "unmount");
+                if (last_turn_ - report >= 5'000'000'000)
+                {
+                    report = last_turn_;
+                    const auto left = session_.stats();
+                    std::cerr << "shorafs: draining log, " << left.dirty_bytes / 4_KiB << " dirty pages, "
+                              << left.visible - left.applied << " records left\n";
+                }
+            }
         }
         session_.close();
     }
@@ -536,6 +590,15 @@ bool log_maintenance::retry_append(std::unique_lock<std::mutex>& guard, std::uin
     return progress;
 }
 
+void log_maintenance::record_wait(log_interval& total, const char* reason, std::uint64_t ns)
+{
+    total.add(ns);
+    if (trace_log)
+    {
+        std::cerr << "log wait reason=" << reason << " ns=" << ns << '\n';
+    }
+}
+
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write, bool observe)
 {
     trace_wait("guard");
@@ -561,7 +624,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write, 
                 park_at_unlock(fs_.mutex_, "SHORAFS_TEST_PACE");
 #endif
                 fs_.wake_.wait_for(lock, std::chrono::nanoseconds(delay), [&] { return turns_ != turn || failure_; });
-                fs_.profile_.pacing.add(monotonic_ns() - now);
+                record_wait(fs_.profile_.pacing, "pace", monotonic_ns() - now);
             }
         }
     }
@@ -627,7 +690,6 @@ void log_maintenance::run(std::stop_token stop)
 #if defined(TAU_SHORA_DISPATCH)
     trace_installer(fs_.mutex_);
 #endif
-    std::uint64_t previous = 0;
     std::uint64_t previous_ms = 0;
     drive_load load;
     std::unique_lock lock(fs_.mutex_);
@@ -710,6 +772,7 @@ void log_maintenance::run(std::stop_token stop)
             {
                 budget = std::min<std::size_t>(budget, 1024);
             }
+            const auto* reason = waiting_ ? "retry" : idle ? "idle" : trace_log ? fs_.session_.turn_reason() : "";
             pacing_.begin(start, budget);
             auto result = fs_.session_.background_step(
                 lock,
@@ -732,16 +795,9 @@ void log_maintenance::run(std::stop_token stop)
             trace_wait("done");
             const auto frames = fs_.session_.stats().applied - started_;
             const auto end = monotonic_ns();
-            result.timing.end(end);
-            if (previous)
-            {
-                fs_.profile_.gap.add(start - previous);
-            }
-            previous = end;
-            fs_.profile_.add(result.timing, end - start, worker_cpu_ns() - cpu, result.pages);
+            fs_.record_turn(result, start, cpu, result.fold ? "fold" : result.remap ? "remap" : reason);
             pacing_.finish(end, result.edits ? frames : 0);
             previous_ms = (end - start) / 1000000;
-            fs_.account(result);
             fs_.background_ += result.edits;
         }
         catch (...)

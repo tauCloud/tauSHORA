@@ -830,9 +830,11 @@ edit, with up to 2,048 frames if it has only references. Limit replay
 of direct overwrites to 128 MiB per turn, including hidden versions.
 Each can cut many old mappings in a fragmented file. Fall back to
 conservative bounds on a short ticket. A trial has no room for forward
-copies. During cleaning or with references, place hot pages with
-it if they are at most a quarter of the others. Otherwise use a
-funded shorter cut. Pinned pages always stay in the log.
+copies. A wide trial waits for active blockers to move or cool.
+On expiry, sweep or pressure, take them in the same pack. For
+ordinary trials during cleaning or with references, include hot pages
+if they are at most a quarter of the others. Otherwise use a funded
+shorter cut. Pinned pages always stay in the log.
 
 A direct append can find the native barrier running or the space
 behind the pack used up. Queue refused appends by arrival. Only the
@@ -847,6 +849,14 @@ depth in frames plus 16,384, capped at two units per frame. Withhold
 that share for each pending frame through the reference. Later inline
 writes cannot extend this wait. All versions keep their actual charges
 and pins until retirement.
+
+On a compact direct overwrite that replaces inline pages, cap the
+withheld share at 8,192 units for nearby requests on the same file.
+This leaves room to reach the sweep trigger. Only forward progress
+over dirty data renews the [200 ms placement delay](../shorafs.md#format-3-write-log).
+With at least 128 MiB of references, start sweeping when free append
+space after reserves falls to one zone plus 1/8 of the referenced
+bytes. A 128 MiB turn can admit another 16 MiB behind it.
 
 In the last 16,384 units allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without

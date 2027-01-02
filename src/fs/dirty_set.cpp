@@ -36,10 +36,11 @@ struct summary
     std::uint64_t due = UINT64_MAX;
     std::uint32_t count = 0;
     std::uint32_t cold = 0;
+    std::uint32_t twice = 0;
 
     summary operator+(summary other) const
     {
-        return {std::min(due, other.due), count + other.count, cold + other.cold};
+        return {std::min(due, other.due), count + other.count, cold + other.cold, twice + other.twice};
     }
 };
 } // namespace
@@ -104,7 +105,12 @@ struct dirty_set::implementation
     {
         if (p.hot)
         {
-            return {std::min(deadline(p.first_ms, options.max_age_ms), deadline(p.last_ms, options.idle_ms)), 1, 0};
+            return {
+                std::min(deadline(p.first_ms, options.max_age_ms), deadline(p.last_ms, options.idle_ms)),
+                1,
+                0,
+                p.rewrites == 1
+            };
         }
         return {deadline(p.first_ms, options.batch_ms), 1, 1};
     }
@@ -375,10 +381,10 @@ std::size_t dirty_set::pinned_pages() const
     return impl_->pinned_count;
 }
 
-std::pair<std::size_t, std::size_t> dirty_set::counts(std::uint64_t ino) const
+std::pair<std::size_t, std::size_t> dirty_set::counts(std::uint64_t ino, std::uint64_t first, std::uint64_t end) const
 {
     impl_->finish();
-    const auto total = impl_->range(impl_->root, {ino, 0}, {ino, UINT64_MAX});
+    const auto total = impl_->range(impl_->root, {ino, first}, {ino, end});
     return {total.count, total.count - total.cold};
 }
 
@@ -532,7 +538,8 @@ dirty_set::readiness dirty_set::service(const request& turn, std::size_t cold_pa
     const auto ready = s.unpinned(s.pins);
     const auto fill = p.stripe_pages - turn.tail_pages;
     const auto target = std::max({fill, cold_pages, std::min(p.batch_pages, p.ticket_pages)});
-    const bool batch = ready.cold >= target && std::min(p.ticket_pages, turn.max_pages) >= fill;
+    const auto eligible = ready.cold + (turn.wide ? ready.twice : 0);
+    const bool batch = eligible >= target && std::min(p.ticket_pages, turn.max_pages) >= fill;
     const bool triggered = ready.count && (force || ready.due <= turn.now_ms || batch);
     return {ready.due, cleaning, force, turn.sweep || cleaning || triggered};
 }
@@ -555,7 +562,7 @@ dirty_set::pack dirty_set::select(const request& turn)
     {
         result.write.reserve(std::min(limit, size()));
     }
-    bool partial = force || result.cleaning;
+    bool partial = force || result.cleaning || turn.wide;
     const auto hot_cut = due_ms <= turn.now_ms ? deadline(turn.now_ms, p.hot_batch_ms) : turn.now_ms;
     for (auto i = s.nodes[0].next; i && s.nodes[i].value.lsn <= turn.through; i = s.nodes[i].next)
     {
@@ -563,7 +570,9 @@ dirty_set::pack dirty_set::select(const request& turn)
         require(result.write.size() + result.carry.size() < p.prefix_pages, errc::bounds, "dirty prefix too large");
         auto item = s.snapshot(i, turn.now_ms);
         const bool due = s.single(item).due <= (item.hot ? hot_cut : turn.now_ms);
-        if (pinned(item.id) || (item.hot && !due && !force))
+        const bool recent = turn.now_ms < deadline(item.last_ms, p.promote_ms);
+        const bool keep = !turn.wide || (item.rewrites >= 2 && recent);
+        if (pinned(item.id) || (item.hot && keep && !due && !force))
         {
             result.carry.push_back(item);
         }
@@ -576,7 +585,7 @@ dirty_set::pack dirty_set::select(const request& turn)
 
     auto& pages = result.write;
     auto count = std::min(pages.size(), limit);
-    if (count >= fill && (!turn.drain || turn.max_pages == SIZE_MAX))
+    if (count >= fill && !turn.wide && (!turn.drain || turn.max_pages == SIZE_MAX))
     {
         count -= (count - fill) % p.stripe_pages;
     }

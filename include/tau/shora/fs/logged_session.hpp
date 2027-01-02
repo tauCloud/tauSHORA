@@ -258,6 +258,8 @@ public:
     std::uint64_t write_room() const;
     // Called between turns by the sole maintenance owner.
     bool can_defer() const;
+    // Diagnostic for a ready worker, before it releases the guard.
+    const char* turn_reason() const;
     bool idle_fold_due() const;
     unsigned pressure_percent() const;
     log_credits credit_stats() const;

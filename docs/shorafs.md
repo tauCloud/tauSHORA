@@ -35,7 +35,10 @@ lose acknowledged writes on device failure regardless of RAID level.
 Ordinary unmount joins the worker, commits outstanding writes and
 leaves the log bound. It can interrupt a grouped overwrite with
 no queued native dependency. Add `--drain-log` at writable mount
-to install the remaining changes on disk at clean unmount.
+to install the remaining changes on disk at clean unmount. It uses
+the worker's grouped turns without retention or pacing. Between turns
+it reports remaining dirty pages and records to stderr every five
+seconds while draining.
 For damaged native replicas, unmount and use
 [`shora fs log-repair`](shorafs-operations.md#write-log) with the original log legs.
 
@@ -90,7 +93,9 @@ At 64 cold pages the worker looks for a quiet interval or a wide
 batch. It runs alongside light streams and [spaces turns](shorafs-random-writes.md#hdd-load)
 during seeks once half the observed room is gone.
 Cold pages become due at 30 s, hot pages at 60 s idle or
-30 minutes total. Pressure can force earlier placement.
+30 minutes total. On a group-capable mount, a single close rewrite
+counts toward the cold trigger. Repeated rewrites can join a waiting
+pack after 10 s without another write. Pressure can force earlier placement.
 The [admission clock](shorafs-random-writes.md#admission) spaces
 writes only near the last turn of credits. Reads and barriers skip
 this delay. Size the [file arena](shorafs-random-writes.md#file-arena-for-a-log)
@@ -107,6 +112,14 @@ mappings under pressure while retaining hot pages.
 While inline data is pending, direct writes leave room in this window
 for later requests. Retiring the inline prefix releases this allowance
 even before the oldest reference retires.
+
+A compact direct overwrite replacing dirty images can spend most of
+this allowance immediately. While it advances, the worker waits up to
+200 ms for the next overlap if all inline pages lie on the same file
+ahead of the stream or within 16 MiB behind it. This can delay cold
+placement past 30 s. Commit deadlines, sweeps and pressure still apply.
+The log retains charges for hidden images until verified retirement.
+Allow space on the volume for these charges, new data and GC.
 Up to 16 MiB of direct writes can queue behind a funded pack in the
 same zone. Refused direct writes retry in order of arrival. Any other
 request short of credits yields to funded requests and
@@ -118,6 +131,10 @@ can admit funded inline writes for the next commit. See the
 [latency model](shorafs-logged.md#mounted-worker-latency) and
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
+`log_min_free_append_pages` counts 4 KiB pages on the zoned volume
+after reservations. Check ring bytes, frames and file slots separately.
+Set `SHORA_LOG_TRACE=1` for turn sizes, triggers, remaining credits
+and individual pacing and refusal waits on stderr.
 Dirty, retained (hot) and pinned bytes count whole inline pages.
 Occupied bytes include pending records and the held floor segment
 prefix. Batch, page, copy, background batch and space retry counts

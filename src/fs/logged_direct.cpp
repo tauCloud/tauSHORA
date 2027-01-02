@@ -116,6 +116,18 @@ bool logged_session::state::inline_append(std::size_t bytes) const
            && copy_slots(end + charge) >= copies + pages - frames + spare;
 }
 
+// The direct queue may arrive out of order. Do not defer unrelated
+// inodes or a trail of pages left behind by a jump. No scan of V.
+bool logged_session::state::covering(std::uint64_t stamp) const
+{
+    if (!referenced || stamp >= rewrite_until || !heat->size())
+    {
+        return false;
+    }
+    const auto first = rewrite_end - std::min(rewrite_end, reorder_bytes);
+    return heat->counts(rewrite_ino, first).first == heat->size();
+}
+
 // The same single append stream funds packs and direct writes. Once
 // the first eligible span fills, its open, active and tail slots can
 // serve any remaining partial zone, then all but one empty zone.
@@ -146,8 +158,22 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
     const auto check_window = [&](std::size_t spans)
     {
         const auto limit = reference_limit();
+        // A funded overwrite consumes its own backlog. With compact
+        // spans, let it spend the window up to the normal sweep trigger.
+        // Still count every hidden reference and every zone crossing.
+        // A slow checkpoint can expire the installation delay. It must
+        // not put the already admitted stream over its soft limit.
+        const bool follows = tx.result.ino == rewrite_ino && at <= rewrite_end + reorder_bytes
+                             && at + reorder_bytes >= rewrite_end && end <= tx.old_size
+                             && reference_cost(pages, spans) < pages;
         const auto frames = referenced && heat->size() ? reference_tail - space.applied : 0;
-        const auto held = frames * limit / std::max(limit / 2, reference_depth + reference_headroom);
+        auto held = frames * limit / std::max(limit / 2, reference_depth + reference_headroom);
+        if (follows)
+        {
+            // Leave room to cross the sweep trigger even when the
+            // next frame does not land exactly on it.
+            held = std::min(held, reference_headroom / 2);
+        }
         if (request_mutex && reference_units + reference_cost(pages, spans) + held > limit)
         {
             throw append_retry("waiting for direct reference credits");

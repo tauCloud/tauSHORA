@@ -59,6 +59,12 @@ this limit may end on a partial stripe.
   and offset order. Copy pins, deferred hot pages and any excess in LSN
   order. A page superseded beyond the cut needs no copy.
 
+For a grouped trial, `wide` allows a partial last stripe. A page with
+one rewrite counts toward the batch even when marked hot. Keep active
+pages with at least two rewrites until the promotion interval has passed
+since their last write. A hot set alone still has its idle and absolute
+deadlines. Pins override both wide selection and forced drain.
+
 Selection updates only the pressure latch. The caller must serialize pin
 changes with outstanding placements, recheck versions and pins, verify
 payloads and commit copies and other dependencies before submitting the

@@ -12,7 +12,7 @@ from random import Random
 import subprocess
 import tempfile
 from threading import Barrier, Event
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 
 from shorafs import bind_log, mounted, require
 
@@ -122,7 +122,7 @@ def verify(point, name, size, rewrite=False, owners=None, patched=False):
         require(not src.read(1), "long stream")
 
 
-def prepare(bindir, root, size, logged, rewrite=False, fragmented=False, sequence=False):
+def prepare(bindir, root, size, logged, rewrite=False, fragmented=False, sequence=False, funded=False):
     cli, fs = bindir / "shora", bindir / "shorafs"
     members = [root / name for name in "abcd"]
     zones = max(8, (3*size + 511)//512 + 4)
@@ -131,10 +131,10 @@ def prepare(bindir, root, size, logged, rewrite=False, fragmented=False, sequenc
         subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=180)
 
     for disk in members:
-        run(cli, "native-member-create", disk, 256, zones + 4, 4096 if rewrite or sequence else 512, 4096)
+        run(cli, "native-member-create", disk, 256, zones + 4, 8192 if funded else 4096 if rewrite or sequence else 512, 4096)
     run(cli, "native-array-create", "raid10", "test", zones, "--format", 9, "--stripe-unit-kib", 64, *members)
     run(cli, "native-volume-create", "files", zones, *members)
-    arena = 393216 if fragmented else 655360 if rewrite else 65536 if sequence else 8192
+    arena = 1048576 if funded else 393216 if fragmented else 655360 if rewrite else 65536 if sequence else 8192
     run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", arena, *members)
     return members, bind_log(cli, members, 3, logged, size=4 << 30, legs=1)
 
@@ -305,6 +305,76 @@ def backlog(bindir, root, size, requests, fragmented, group_stop=False):
         require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
 
 
+def writeback(bindir, root, case):
+    """One dense file, with a duplicate lane only in the eight-job burst."""
+    size = 32768
+    lanes, writes = {"burst": (8, 645000), "single": (32, 580000),
+                     "stream": (32, 734016), "drain": (32, 786432)}[case]
+    fs = bindir / "shorafs"
+    point = root / "mnt"
+    point.mkdir()
+    path = point / "rewrite"
+    members, logs = prepare(bindir, root, size, True, rewrite=True, funded=True)
+    options = [*logs, "--workers", "32", "--parallel-reads", "--kernel-cache", "--no-open"]
+    with mounted(fs, members, point, *options, "--drain-log", shutdown_timeout=900):
+        stream(point, path.name, size)
+
+    def stats():
+        return json.loads(subprocess.check_output([fs, "cache", "stats", path]))
+
+    owners = bytearray(size * 256)
+    report = root / "stats"
+    if case == "drain":
+        options.append("--drain-log")
+    with (report.open("wb") as output,
+          mounted(fs, members, point, *options, stats=output, startup_timeout=300, shutdown_timeout=900)):
+        fd = os.open(path, os.O_WRONLY | os.O_DIRECT)
+        try:
+            def scatter(i):
+                lane = 0 if case == "burst" and i == 1 else i
+                positions = Random(47011 + lane).sample(range(lane, size * 256, lanes), writes // lanes)
+                with mmap.mmap(-1, 4096) as data:
+                    data[:] = pattern(2*size + lane, 4096)
+                    for pos in positions:
+                        require(os.pwrite(fd, data, pos * 4096) == 4096, "short scatter")
+                        owners[pos] = lane + 1
+
+            begin = monotonic_ns()
+            with ThreadPoolExecutor(max_workers=lanes) as pool:
+                list(pool.map(scatter, range(lanes)))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        start = monotonic_ns()
+        before = stats()
+        dirty = before["log_dirty_bytes"]
+        require(dirty > 16*MIB, "no backlog left to test")
+        print(case, writes, "writes", round((start-begin)/1e9, 2), "s", dirty//MIB, "MiB dirty", flush=True)
+        if case == "stream":
+            stream(point, path.name, size, rewrite=True)
+            after = stats()
+            require(after["log_pages"] - before["log_pages"] < dirty // 8192, "placed most of the overlap")
+        elif case != "drain":
+            while stats()["log_dirty_bytes"]:
+                require(monotonic_ns() - start < 900_000_000_000, "idle drain timed out")
+                sleep(.5)
+        stop = monotonic_ns()
+    end = monotonic_ns()
+    lines = report.read_bytes().splitlines()
+    for line in lines:
+        if line.startswith((b"log turn ", b"log wait ", b"shorafs: draining")):
+            print(line.decode())
+    final, = [json.loads(line) for line in lines if line.startswith(b"{")]
+    print("service_s", (stop-start)/1e9, "unmount_s", (end-stop)/1e9,
+          {k: v for k, v in final.items() if k.startswith("log_")}, flush=True)
+    require(not final["log_dirty_bytes"], "backlog survived")
+    if case != "stream":
+        turns = final["log_turn_sizes"]
+        require(turns["64"] < 100 and turns["16384"] + turns["8192"], "no wide retirement")
+    with mounted(fs, members, point, *logs, "--read-only", startup_timeout=600, shutdown_timeout=300):
+        verify(point, path.name, size, rewrite=case == "stream", owners=None if case == "stream" else owners)
+
+
 def exercise(bindir, root, size, logged):
     fs = bindir / "shorafs"
     point = root / "mnt"
@@ -327,6 +397,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--mib", type=int, default=512)
+    parser.add_argument("--writeback", choices=("burst", "single", "stream", "drain"),
+                        help="32 GiB dense overwrite with a 4 GiB log and a fully funded arena")
     parser.add_argument("--sequence", choices=("clean", "churn", "random"),
                         help="one direct stream, final fsync, direct scan and remount on a single log")
     parser.add_argument("--rewrite", type=int, metavar="WRITES_PER_WORKER",
@@ -341,7 +413,11 @@ if __name__ == "__main__":
             "--fragmented needs --mib 32768 --rewrite 32768")
     require(not args.group_stop or (args.rewrite and not args.fragmented and args.rewrite <= 4*args.mib),
             "--group-stop needs --rewrite with disjoint samples and excludes --fragmented")
-    if args.sequence:
+    if args.writeback:
+        require(not args.sequence and not args.rewrite, "--writeback runs a separate workload")
+        with tempfile.TemporaryDirectory(prefix="shorafs-writeback-") as tmp:
+            writeback(args.bindir.resolve(), Path(tmp), args.writeback)
+    elif args.sequence:
         require(args.rewrite is None, "--sequence excludes --rewrite")
         with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
             sequence(args.bindir.resolve(), Path(tmp), args.mib, args.sequence)

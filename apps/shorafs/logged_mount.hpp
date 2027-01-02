@@ -35,6 +35,7 @@ class logged_mount
     const std::size_t max_write_;
     file_cache cache_;
     log_profile profile_;
+    std::uint64_t last_turn_ = 0;
     using file = shora_fs::file;
     using listing = std::vector<shora_fs::directory_entry>;
     std::mutex mutex_;
@@ -47,6 +48,7 @@ class logged_mount
 
     file_cache::file snapshot(std::uint64_t ino);
     void account(const logged_session::drain_result& result);
+    void record_turn(logged_session::drain_result& result, std::uint64_t start, std::uint64_t cpu, const char* reason);
 
 public:
     logged_mount(
@@ -283,13 +285,17 @@ class log_maintenance
     bool recovering_ = false;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
 
+    static void record_wait(log_interval& total, const char* reason, std::uint64_t ns);
+
     struct refusal_timer
     {
         log_interval& total;
+        const char* reason;
         clock::time_point start = clock::now();
 
-        explicit refusal_timer(log_interval& interval)
+        refusal_timer(log_interval& interval, const char* why)
             : total(interval)
+            , reason(why)
         {
         }
 
@@ -298,7 +304,11 @@ class log_maintenance
 
         ~refusal_timer()
         {
-            total.add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count());
+            record_wait(
+                total,
+                reason,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count()
+            );
         }
     };
 
@@ -340,7 +350,7 @@ public:
             }
             catch (const logged_session::append_retry& refusal)
             {
-                const refusal_timer timer{fs_.profile_.refused};
+                const refusal_timer timer{fs_.profile_.refused, refusal.what()};
                 trace_wait(refusal.what());
                 if (!retry_append(guard, arrival, collected))
                 {
@@ -350,7 +360,7 @@ public:
             }
             catch (const logged_session::retry& refusal)
             {
-                const refusal_timer timer{fs_.profile_.refused};
+                const refusal_timer timer{fs_.profile_.refused, refusal.what()};
                 trace_wait(refusal.what());
                 if (!advance(guard, collected))
                 {

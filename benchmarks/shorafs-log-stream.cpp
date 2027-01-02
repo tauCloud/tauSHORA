@@ -7,6 +7,7 @@
 #include "log-timing.hpp"
 #include "v9-scratch.hpp"
 
+#include <cstdlib>
 #include <future>
 #include <latch>
 #include <map>
@@ -18,7 +19,6 @@ using namespace tau::shora;
 using namespace tau::shora::test;
 
 constexpr unsigned depth = 16;
-constexpr unsigned zones = 130;
 constexpr auto backlog_bytes = 1_GiB;
 
 void report(std::string_view name, std::vector<std::uint64_t>& samples)
@@ -177,7 +177,7 @@ result threaded(
                                     catch (const logged_session::retry& e)
                                     {
                                         refusal[index] = e.what();
-                                        windows[index] += refusal[index] == "reference window full";
+                                        windows[index] += refusal[index] == "waiting for direct reference credits";
                                         throw;
                                     }
                                 }
@@ -387,23 +387,39 @@ void drain(logged_session& log, std::unique_lock<std::mutex>& guard, timing_mode
     std::uint64_t turns = 0;
     while (log.stats().applied != log.stats().visible)
     {
+        const auto start = model.sync();
+        const auto prior = log.stats().applied;
         const auto step = log.background_step(guard, log.background_budget(), true);
+        if (std::getenv("SHORA_LOG_TRACE"))
+        {
+            std::cout << "reason=" << (step.fold ? "fold" : "drain") << " frames=" << log.stats().applied - prior
+                      << " pages=" << step.pages << " ms=" << (model.sync() - start) / 1000000 << '\n';
+        }
         check(step.edits || step.fold, "stalled after stream");
         ++turns;
     }
     std::cout << "drain_ms " << (model.sync() - begin) / 1000000 << " turns " << turns << '\n' << std::flush;
 }
 
-result measure(unsigned count, std::string_view mode, bool realtime, unsigned backlog = 0, unsigned prefix = 0)
+result measure(
+    unsigned count,
+    std::string_view mode,
+    bool realtime,
+    unsigned backlog = 0,
+    unsigned prefix = 0,
+    bool tight = false
+)
 {
     const bool workload = mode == "clean" || mode == "churn" || mode == "random";
     const bool probe = workload || mode == "offset" || mode == "prelude" || mode == "pending";
+    // Two file generations, every outstanding inline charge and GC space.
+    const auto zones = mode == "rewrite" && !tight ? 160U : 130U;
     v9_rig rig({raid_layout::raid10, 4}, zones + 4);
     {
         auto array = rig.create(zones);
         array->create_volume("vol", zones);
         const bool rewrite = mode == "rewrite";
-        shora_fs fs(*array, "vol", shora_fs::mode::format, rewrite ? 655360 : (backlog || probe) ? 65536 : 8192, 3);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, rewrite ? 1048576 : (backlog || probe) ? 65536 : 8192, 3);
         fs.create("stream");
         fs.create("sync");
         if (backlog)
@@ -611,6 +627,9 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         }
         ++completed;
     };
+    std::map<std::string, unsigned> reasons;
+    std::uint64_t packed = 0;
+    unsigned collections = 0;
     unsigned refusals = 0;
     unsigned blocked = 0;
     unsigned longest = 0;
@@ -618,7 +637,7 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
     std::uint64_t previous_ms = 0;
     while (completed < count)
     {
-        bool refused = false;
+        const char* refused = nullptr;
         try
         {
             write();
@@ -627,8 +646,10 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
         catch (const logged_session::retry& e)
         {
             check(probe || mode == "rewrite", "unexpected FIFO refusal");
-            refused = true;
-            refusals += std::string_view(e.what()) == "reference window full";
+            const auto entry = reasons.try_emplace(e.what()).first;
+            refused = entry->first.c_str();
+            ++entry->second;
+            refusals += std::string_view(e.what()) == "waiting for direct reference credits";
             longest = std::max(longest, ++blocked);
         }
         if (mode == "mixed" && completed % depth == 0)
@@ -659,7 +680,20 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
                     continue;
                 }
             }
+            if (refused && log->stats().applied == log->stats().visible)
+            {
+                const auto begin = model->sync();
+                check(tight && log->collect(), "no space after retirement");
+                if (std::getenv("SHORA_LOG_TRACE"))
+                {
+                    std::cout << "MiB=" << completed << " reason=collect wait=" << refused
+                              << " ms=" << (model->sync() - begin) / 1000000 << '\n';
+                }
+                ++collections;
+                continue;
+            }
             load.started();
+            const auto* reason = refused ? "retry" : log->turn_reason();
             // Isolate the initial sync of background_step from installation.
             const auto begin = model->sync();
             log->sync();
@@ -696,8 +730,18 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
                     return;
                 }
             };
-            const auto step = log->background_step(guard, log->background_budget(), refused, overlap);
-            check(!refused || step.edits, "no progress on retry");
+            const auto step = log->background_step(guard, log->background_budget(), refused != nullptr, overlap);
+            packed += step.pages;
+            if (std::getenv("SHORA_LOG_TRACE"))
+            {
+                const auto space = log->stats();
+                std::cout << "MiB=" << completed << " reason=" << (step.fold ? "fold" : reason)
+                          << " wait=" << (refused ? refused : "none") << " pages=" << step.pages
+                          << " dirty=" << space.dirty_bytes / 4_KiB << " append=" << space.free_pages
+                          << " slots=" << space.free_slots << " frames=" << space.free_frames
+                          << " ms=" << (model->sync() - begin) / 1000000 << '\n';
+            }
+            check(!refused || step.edits || step.fold, "no progress on retry");
             previous_ms = (model->sync() - begin) / 1000000;
             installs += step.edits;
             install_ns += model->sync() - committed;
@@ -740,6 +784,14 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
     report("write", writes);
     if (mode == "rewrite")
     {
+        const auto credits = log->credit_stats();
+        std::cout << " collections " << collections << " packed " << packed << " min_append "
+                  << credits.append_pages.minimum << " min_frames " << credits.frames.minimum << " min_slots "
+                  << credits.slots.minimum;
+        for (const auto& [reason, times] : reasons)
+        {
+            std::cout << " [" << reason << "] " << times;
+        }
         std::cout << " window_refusals " << refusals << " consecutive_waits " << longest;
     }
     report("dsync", syncs);
@@ -786,6 +838,11 @@ result measure(unsigned count, std::string_view mode, bool realtime, unsigned ba
     if (mode == "rewrite")
     {
         check(writes.back() <= 2'000'000'000, "rewrite stalled behind the backlog");
+        if (!tight && count == 32768 && backlog >= 196608 && backlog <= 786432)
+        {
+            check(!packed && reasons.empty(), "placed or refused a funded overwrite");
+            check(writes.back() < 200'000'000, "slow funded overwrite");
+        }
         drain(*log, guard, *model);
         for (unsigned i = 0; i < count; ++i)
         {
@@ -826,10 +883,12 @@ try
             return 0;
         }
     }
-    const bool rewrite = argc == 5 && std::string_view(argv[4]) == "--rewrite";
+    const bool tight = argc == 5 && !realtime && std::string_view(argv[4]) == "--tight";
+    const bool rewrite = tight || (argc == 5 && std::string_view(argv[4]) == "--rewrite");
     check(
         argc == 2 || (realtime && argc <= 4) || (rewrite && (realtime || std::string_view(argv[2]) == "--model")),
-        "usage: shora_fs_log_stream MiB [--realtime [BACKLOG_PAGES] | (--model|--realtime) BACKLOG_PAGES --rewrite "
+        "usage: shora_fs_log_stream MiB [--realtime [BACKLOG_PAGES] | (--model|--realtime) BACKLOG_PAGES --rewrite | "
+        "--model BACKLOG_PAGES --tight "
         "| (--offset|--pending) KiB | --prelude BACKLOG_MiB | [--realtime] (--clean|--churn) | --random]"
     );
     const auto n = std::stoul(argv[1]);
@@ -839,7 +898,7 @@ try
     const auto count = static_cast<unsigned>(n);
     if (backlog)
     {
-        measure(count, rewrite ? "rewrite" : "direct", realtime, backlog);
+        measure(count, rewrite ? "rewrite" : "direct", realtime, backlog, 0, tight);
         return 0;
     }
     const auto stage = measure(count, "stage", realtime);

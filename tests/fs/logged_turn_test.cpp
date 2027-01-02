@@ -21,14 +21,17 @@ struct volume
     std::shared_ptr<v9_media> media;
     std::shared_ptr<v9_device> leg;
 
-    explicit volume(std::uint64_t log_bytes = 1_GiB)
-        : rig({raid_layout::raid10, 4}, 7, 128_MiB, {4096, 8192, 8192, 0, 0})
+    explicit volume(std::uint64_t log_bytes = 1_GiB, bool groups = false)
+        : rig({raid_layout::raid10, 4},
+              7,
+              groups ? 512_MiB : 128_MiB,
+              {4096, groups ? 16384U : 8192U, groups ? 16384U : 8192U, 0, 0})
         , media(std::make_shared<v9_media>("leg", log_bytes))
     {
         {
             auto array = rig.create(5, 64_KiB);
             array->create_volume("vol", 5);
-            shora_fs fs(*array, "vol", shora_fs::mode::format, 12288, 3);
+            shora_fs fs(*array, "vol", shora_fs::mode::format, groups ? 49152U : 12288U, 3);
             for (const auto* name : {"old", "stream", "other"})
             {
                 fs.create(name);
@@ -47,7 +50,7 @@ struct volume
         write_log_fence::bind(members(), "vol", logs(), write_log_fence::mode::single, {}, &plan);
         logged_session fs(members(), "vol", logs(), mode::writable);
         check(
-            plan.pages == 12288 && plan.live_slots == plan.pages * 24 - fs.stats().free_slots,
+            plan.pages == (groups ? 49152U : 12288U) && plan.live_slots == plan.pages * 24 - fs.stats().free_slots,
             "wrong live slot allowance"
         );
         const auto frames = ((log_bytes - 8_KiB) / 8_MiB - 1) * 1819;
@@ -618,6 +621,177 @@ void rewrite_turn()
     fs.audit();
 }
 
+// Mix fresh pages with an interleaved duplicate lane. The survivors
+// do not end on a stripe. A trial must not strand them behind copies.
+void idle_groups()
+{
+    const volume disk(4_GiB, true);
+    std::int64_t now = 0;
+    std::mutex mutex;
+    constexpr unsigned pages = 6001;
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, [&] { return now; });
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        for (unsigned i = 0; i < pages; ++i)
+        {
+            const auto at = i / 2 * page;
+            fs.write(target(i), at, image(i));
+            if (i % 7 == 0)
+            {
+                fs.write(target(i), at, image(i + 1));
+            }
+        }
+        fs.sync();
+        const auto result = fs.background_step(guard, fs.background_budget());
+        check(result.pages == pages && !result.carried, "a second touch split the group");
+        check(fs.read(old_file, 0, page) == image(1), "wrong grouped replacement");
+
+        // Only the latest image of an active hot set should leave.
+        for (unsigned pass = 0; pass < 4; ++pass)
+        {
+            for (unsigned i = 0; i < pages; ++i)
+            {
+                fs.write(target(i), i / 2 * page, image(i + pass));
+            }
+            now += 1000000000;
+        }
+        fs.sync();
+        check(!fs.needs_service(), "placed an active hot set");
+        now += 60000000000;
+        std::uint64_t largest = 0;
+        while (fs.stats().visible != fs.stats().applied)
+        {
+            const auto step = fs.background_step(guard, fs.background_budget());
+            check(step.edits || step.fold, "stalled expired group");
+            largest = std::max(largest, step.pages);
+        }
+        check(largest > 4096, "expired rewrites trickled out");
+    }
+    const volume cold(disk, policy::drop_all);
+    const logged_session replay(cold.members(), "vol", cold.logs(), mode::read_only);
+    check(replay.read(old_file, 0, page) == image(3), "wrong expired replacement");
+}
+
+void active_blocker()
+{
+    const volume disk(4_GiB, true);
+    std::int64_t now = 0;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, [&] { return now; });
+    std::mutex mutex;
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    for (unsigned i = 0; i < 6000; ++i)
+    {
+        fs.write(target(i), i / 2 * page, image(i));
+        if (i == 100)
+        {
+            fs.write(target(i), i / 2 * page, image(20));
+            fs.write(target(i), i / 2 * page, image(21));
+        }
+    }
+    fs.sync();
+    now = 8000000000;
+    check(!fs.background_step(guard, fs.background_budget()).edits, "split a group at an active page");
+    check(fs.service_delay_ms() == 2000, "missed blocker expiry");
+    now += 2000000000;
+    const auto step = fs.background_step(guard, fs.background_budget());
+    check(step.pages == 6000 && !step.carried, "stalled behind an idle rewrite");
+}
+
+void overlapping_stream()
+{
+    const volume disk(4_GiB);
+    std::int64_t now = 0;
+    std::mutex mutex;
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, [&] { return now; });
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        for (unsigned i = 0; i < 12 * 256; i += 4)
+        {
+            fs.write(old_file, i * page, image(i));
+        }
+        fs.sync();
+        now = 29999000000;
+        const byte_buffer chunk(1_MiB, 99);
+        for (unsigned i : {0, 2, 1, 3})
+        {
+            fs.write(old_file, i * 1_MiB, chunk);
+            now += 5000000;
+            check(!fs.needs_service(), "placed the next range of a rewrite");
+        }
+        fs.sync();
+        now += 200000000;
+        check(fs.needs_service(), "missed an interrupted rewrite");
+        fs.write(old_file, 4_MiB, chunk);
+        fs.write(other, 0, image(91));
+        check(fs.needs_service(), "deferred unrelated dirty data");
+        fs.sync();
+    }
+    const volume cold(disk, policy::drop_all);
+    logged_session replay(cold.members(), "vol", cold.logs(), mode::writable);
+    check(replay.read(old_file, 0, 5_MiB) == byte_buffer(5_MiB, 99), "lost covering references");
+    check(replay.read(old_file, 5_MiB, page) == image(5_MiB / page), "lost uncovered page");
+    replay.drain();
+    replay.audit();
+}
+
+// A direct suffix hides an entire inline prefix. Even one later
+// inline write used to limit each retirement to 1,024 frames.
+void superseded_group()
+{
+    const volume disk(4_GiB, true);
+    std::mutex mutex;
+    const byte_buffer chunk(1_MiB, 99);
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        for (unsigned i = 0; i < 6144; ++i)
+        {
+            fs.write(old_file, i % 3072 * page, image(i));
+        }
+        const auto cut = fs.stats().visible;
+        for (unsigned i = 0; i < 12; ++i)
+        {
+            fs.write(old_file, i * 1_MiB, chunk);
+        }
+        fs.write(other, 0, image(77));
+        fs.sync();
+        const auto step = fs.background_step(guard, fs.background_budget(), true);
+        const auto space = fs.stats();
+        check(step.edits && !step.carried && !step.pages && space.applied == cut, "short obsolete prefix");
+        check(space.referenced_pages == 3072 && space.dirty_bytes == page, "released the live suffix");
+    }
+    const volume cold(disk, policy::drop_all);
+    logged_session replay(cold.members(), "vol", cold.logs(), mode::writable);
+    check(replay.read(old_file, 11_MiB, 1_MiB) == chunk, "lost suffix reference");
+    check(replay.read(other, 0, page) == image(77), "lost suffix image");
+    replay.drain();
+    replay.audit();
+}
+
+void grouped_close()
+{
+    const volume disk(4_GiB, true);
+    {
+        cli::logged_mount fs(disk.members(), "vol", disk.logs(), true, 0, false);
+        for (unsigned i = 0; i < 6000; ++i)
+        {
+            fs.write(target(i), i / 2 * page, image(i), false);
+        }
+        fs.finish(true);
+        const auto s = fs.log_stats();
+        check(!s.dirty && s.pages == 6000 && s.batches == 1 && !s.background, "short unmount packs");
+        check(s.profile.turns.count && s.profile.turns.ns, "missing shutdown profile");
+    }
+    const volume cold(disk, policy::drop_all);
+    const logged_session replay(cold.members(), "vol", cold.logs(), mode::read_only);
+    const auto space = replay.stats();
+    check(space.applied == space.visible && replay.read(other, 2999 * page, page) == image(5999), "short drain");
+}
+
 void wide_turn()
 {
     using namespace std::chrono_literals;
@@ -816,6 +990,11 @@ void logged_turn_tests()
     bounded_bypass();
     rewrite_window();
     rewrite_turn();
+    idle_groups();
+    active_blocker();
+    overlapping_stream();
+    superseded_group();
+    grouped_close();
     wide_turn();
     ordered_retry();
 }

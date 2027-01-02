@@ -97,6 +97,42 @@ instantly. A [fold](rfcs/0053-shorafs-slot-deltas.md#folding) can
 now use empty-log intervals. The next installation still has to
 finish an interrupted fold.
 
+### Overwrite and drain checks
+
+Use a 4 GiB single log with 512-byte sectors, four RAID10 members
+and a 32 GiB file. The virtual disks charge 250 MiB/s per member,
+10 ms seeks, 8.33 ms rotation and 14 ms flushes. The stream also
+charges one 2 GiB/s log leg. These are model times, excluding CPU.
+Set `SHORA_LOG_TRACE=1` for individual turns.
+
+| Benchmark and arguments | Previous | Grouped worker |
+|---|---:|---:|
+| `shora_fs_log_mixes burst` | 607.587 s | 21.000 s |
+| `shora_fs_log_mixes single` | 17.433 s | 17.433 s |
+| `shora_fs_log_mixes serial` vs `unmount` | 4,052.995 s | 23.485 s |
+| `shora_fs_log_mixes files` | 4.518 s | 4.518 s |
+| `shora_fs_log_stream 32768 --model 770048 --rewrite` | 189.3 MiB/s | 485.9 MiB/s |
+| Same stream with `--tight` | 167.3 MiB/s | 231.3 MiB/s |
+
+The mixes park the installer for 15 s of arrivals. Two of eight lanes
+repeat the same offsets in `burst`. Of 645,000 frames, 545,755 pages
+survive. A single carry could reject a whole trial, even from rounding
+to a stripe. Turns of 1–64 pages fell from 4,518 to four.
+`single` uses 580,000 distinct pages. Explicit drain took 48 packs
+for 786,432 pages. Use `shora_fs_log_policy --burst` to include
+concurrent service at an assumed 30,000 pages/s.
+
+The depth-16 stream overwrites 2,873 MiB of scattered dirty data.
+On 80 GiB the first old refusal at 909 MiB was for reference credits.
+The earlier inline frames withheld most of the window. No foreground
+installation or refusal remained. Maximum write time fell from 729
+to 156 ms. Post-sync retirement rose from 21.376 to 26.190 s.
+
+On 65 GiB the two file generations plus GC reserve exceed the volume.
+The old run failed the two-second check at 19.624 s. Earlier sweeping
+cut this to 1.193 s with four collections. Free append pages still
+fell to 92. Refusals here count retries at the head of the FIFO.
+
 ### Burst model
 
 Run `shora_fs_log_policy` with benchmarks enabled. Depth 32, 927,690

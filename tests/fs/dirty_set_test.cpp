@@ -88,6 +88,25 @@ void hot_deadlines()
     }
 }
 
+void wide_selection()
+{
+    dirty_set set(8, {.stripe_pages = 2});
+    set.pin(a, unit);
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        const key id{2, i * unit};
+        set.write(id, 2 * i + 1, 0);
+        set.write(id, 2 * i + 2, 1);
+    }
+    set.write(b, 11, 2);
+    check(set.counts(2, unit, 4 * unit).first == 3 && !set.counts(2, 5 * unit).first, "wrong overwrite range");
+    const auto ready = set.select({.through = 11, .now_ms = 2, .wide = true});
+    check(ready.write.size() == 3 && ready.carry.size() == 2, "short stripe of second touches");
+    check(ready.carry[0].id == a && ready.carry[1].id == b, "lost a pin or an active page");
+    const auto forced = set.select({.through = 11, .now_ms = 2, .drain = true, .wide = true});
+    check(forced.write.size() == 4 && forced.carry.size() == 1 && forced.carry[0].id == a, "wide drain lost pin");
+}
+
 void replay_order()
 {
     dirty_set online(128);
@@ -450,6 +469,7 @@ void shorafs_dirty_set_tests()
 {
     versions();
     hot_deadlines();
+    wide_selection();
     replay_order();
     ranges();
     placement();

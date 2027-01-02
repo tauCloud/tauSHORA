@@ -3,6 +3,7 @@
 #include "../apps/shorafs/log_policy.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <vector>
@@ -20,6 +21,8 @@ struct model
 {
     ns retirement = 0;
     bool legacy = false;
+    unsigned depth = 32;
+    bool duplicate = false, trace = false;
     retirement_clock clock{};
     drive_load load{};
     ns now = 1, due = UINT64_MAX, active = 0, backlog = 0, accepted = 0, stalls = 0;
@@ -56,7 +59,16 @@ struct model
                 active = std::min(budget, 4096 + capacity - backlog);
                 // RFC 0052 fixed positioning and barrier charge. Scale
                 // the transfer term to the specified full-turn rate.
-                due += 180 * ms + (group * second / retirement - 180 * ms) * active / group;
+                // One pair in eight shares the image cost, but both
+                // frames stay charged through verified retirement.
+                const auto pages = active - (duplicate ? active / 8 : 0);
+                due += 180 * ms + (group * second / retirement - 180 * ms) * pages / group;
+                if (trace)
+                {
+                    std::cout << "at_ms=" << now / ms << " reason=" << (backlog >= group ? "group" : "tail")
+                              << " frames=" << active << " pages=" << pages << " service_ms=" << (due - now) / ms
+                              << '\n';
+                }
             }
         }
         now = end;
@@ -91,7 +103,7 @@ struct model
         std::deque<std::pair<ns, ns>> queue;
         while (offer < end || !queue.empty())
         {
-            if (offer < end && queue.size() < 32 && (queue.empty() || offer < queue.front().first))
+            if (offer < end && queue.size() < depth && (queue.empty() || offer < queue.front().first))
             {
                 advance(std::max(now, offer));
                 const auto ready = now + delay();
@@ -122,6 +134,28 @@ struct model
         return accepted - before;
     }
 
+    void scatter(ns rate)
+    {
+        const auto requests = burst(rate, 15);
+        const auto peak = backlog;
+        const auto start = now;
+        while (due != UINT64_MAX)
+        {
+            advance(due);
+        }
+        ns longest = 0;
+        for (const auto& waits : latency)
+        {
+            if (!waits.empty())
+            {
+                longest = std::max(longest, std::ranges::max(waits));
+            }
+        }
+        std::cout << "depth=" << depth << " requests=" << requests << " outstanding=" << peak
+                  << " drain_ms=" << (now - start) / ms << " tail=" << backlog << " refused=" << stalls
+                  << " max_gate_us=" << longest / 1000 << '\n';
+    }
+
     void run(ns rate, ns seconds)
     {
         const auto first = burst(rate, seconds);
@@ -143,8 +177,17 @@ struct model
 };
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--burst")
+    {
+        // A queueing control. Compare with the actual prefix choices
+        // and timed RAID10 commands in shora_fs_log_mixes.
+        const bool trace = std::getenv("SHORA_LOG_TRACE") != nullptr;
+        model{.retirement = 30000, .depth = 8, .duplicate = true, .trace = trace}.scatter(43000);
+        model{.retirement = 30000, .trace = trace}.scatter(38667);
+        return 0;
+    }
     std::cout << "policy,service,rate,seconds,first,backlog,b50,b95,b99,bmax,at50,at95,at99,atmax,"
                  "after50,after95,after99,aftermax,idle,second,refused\n";
     for (const auto speed : {2850U, 12000U, 30000U})

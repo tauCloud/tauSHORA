@@ -328,6 +328,7 @@ wl::recovery_points logged_session::state::credits()
     records.clear();
     copies = carry_pairs = 0;
     packed = referenced = reference_units = 0;
+    rewrite_ino = rewrite_end = rewrite_until = 0;
     reserve();
     capacity_slots = space.free_slots;
     capacity_pages = space.free_pages;
@@ -741,6 +742,30 @@ bool logged_session::can_defer() const
     const auto turn = s.turn_request(background_budget(), s.low_credits());
     const auto status = s.heat->service(turn);
     return !turn.sweep && !status.force && status.due_ms > turn.now_ms && s.commit_wait_ms(turn.now_ms);
+}
+
+const char* logged_session::turn_reason() const
+{
+    const auto& s = *state_;
+    if (remap_pending() || read_repair_pending() || s.records.empty())
+    {
+        return "maintenance";
+    }
+    const auto turn = s.turn_request(background_budget(), s.low_credits());
+    const auto status = s.heat->service(turn);
+    if (status.force || status.cleaning)
+    {
+        return "pressure";
+    }
+    if (!s.commit_wait_ms(turn.now_ms))
+    {
+        return "commit";
+    }
+    if (turn.sweep)
+    {
+        return "sweep";
+    }
+    return status.due_ms <= turn.now_ms ? "age" : "batch";
 }
 
 bool logged_session::idle_fold_due() const
@@ -1725,6 +1750,7 @@ dirty_set::request logged_session::state::turn_request(std::size_t budget, bool 
     turn.max_pages = std::min({budget, ticket_pages, span_pages, request_mutex ? group_pages : max_install_pages});
     // Replay builds the sorted file maps off-lock.
     turn.sort_writes = false;
+    turn.wide = request_mutex && index.pages >= paged_index::max_install_nodes;
     turn.drain = force || pressure;
     turn.clock_uncertain = turn.now_ms < last_ms;
     // A run of creates with cold inline data can gather a full pack
@@ -1735,7 +1761,12 @@ dirty_set::request logged_session::state::turn_request(std::size_t budget, bool 
     // Give a following reference stream its normal idle interval.
     // Pressure, page deadlines and the separate commit clock still win.
     const bool streaming = request_mutex && referenced && !turn.clock_uncertain && turn.now_ms < idle_ms;
-    turn.sweep = (!heat->size() && (turn.drain || turn.clock_uncertain || turn.now_ms >= idle_ms))
+    // At most 128 MiB of references retire per turn, while the
+    // foreground can queue another 16 MiB. Start sweeping before
+    // that queue can consume the last zone needed to reach GC.
+    const bool replenish =
+        rewrite_ino && referenced >= 128_MiB / page && space.free_pages <= soft_reserve + zone_pages + referenced / 8;
+    turn.sweep = replenish || (!heat->size() && (turn.drain || turn.clock_uncertain || turn.now_ms >= idle_ms))
                  || reference_units + reference_headroom >= reference_limit()
                  || (!streaming && !gather && !records.front().ino && records.size() >= step_frames);
     return turn;
@@ -1758,6 +1789,12 @@ std::uint64_t logged_session::state::commit_wait_ms(std::uint64_t stamp) const
 std::uint64_t logged_session::state::wait_ms(const dirty_set::request& turn, std::size_t cold_pages) const
 {
     const auto status = heat->service(turn, cold_pages);
+    // Let the foreground replace images in the next range. This only
+    // postpones installation. The commit deadline is checked separately.
+    if (!status.force && !status.cleaning && !turn.sweep && covering(turn.now_ms))
+    {
+        return rewrite_until - turn.now_ms;
+    }
     if (turn.drain || status.force || status.due_ms <= turn.now_ms)
     {
         return 0;
@@ -1781,7 +1818,7 @@ std::uint64_t logged_session::state::wait_ms(const dirty_set::request& turn, std
         // expires. Coalesce new arrivals, but never defer a pressure edge.
         if (blocked_at == space.visible)
         {
-            return delay;
+            return blocked_until ? std::min(delay, blocked_until - std::min(blocked_until, turn.now_ms)) : delay;
         }
         if (turn.now_ms < retry_ms)
         {
@@ -1811,6 +1848,7 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     const auto bytes = segment * config.segments;
     const auto available = std::min(space.free_frames, copy_slots(end));
     const auto spare = std::min<std::uint64_t>(available - copies, step_copies);
+    blocked_until = 0;
     ++space.selection_scans;
     const auto defer = [&]
     {
@@ -1869,7 +1907,7 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     auto safe = through;
     auto narrow = through;
     bool within = true;
-    const auto extra = turn.drain ? 0 : spare;
+    const auto extra = turn.drain || turn.wide ? 0 : spare;
     std::array<std::uint64_t, step_frames> files{};
     std::size_t used = 0;
     std::size_t creates = 0;
@@ -1988,8 +2026,18 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         return plan;
     };
     auto plan = select_prefix();
-    if (speculative && (referenced || plan.cleaning) && !plan.carry.empty()
-        && plan.carry.size() <= plan.write.size() / 4)
+    if (wide && speculative && !plan.carry.empty() && !turn.drain && !turn.sweep && !plan.cleaning
+        && heat->service(turn).due_ms > turn.now_ms && !heat->pinned_pages())
+    {
+        // Wait for active blockers to move to the tail or cool together.
+        // Retry on a new arrival or after the promotion interval even
+        // when the rest of the log has no earlier deadline.
+        const auto last = std::ranges::max_element(plan.carry, {}, &dirty_set::page::last_ms);
+        blocked_until = last->last_ms + dirty_set::policy{}.promote_ms;
+        return defer();
+    }
+    if (speculative && !plan.carry.empty()
+        && (wide || ((referenced || plan.cleaning) && plan.carry.size() <= plan.write.size() / 4)))
     {
         // A few hot pages must not shrink the whole trial to its
         // conservative cut. Place them along with their neighbours,
@@ -2203,8 +2251,12 @@ std::size_t logged_session::state::group_budget(std::size_t budget) const
          space.free_pages - std::min(space.free_pages, soft_reserve)}
     );
     const auto limit = std::min({budget, group_limit, ticket_pages, span_pages, inline_pages + room});
-    if (limit <= inline_pages || referenced || bypass_pages || index.orphans || heat->size() <= inline_pages
-        || index.pages < paged_index::max_install_nodes)
+    // A covering stream can leave thousands of superseded images
+    // before the first reference. Bound that prefix by images even
+    // if very few survive. Never group the direct records themselves.
+    const bool rewrite = referenced && rewrite_ino && records.front().overwrite && records.front().ino == rewrite_ino;
+    if (limit <= inline_pages || (!rewrite && (referenced || heat->size() <= inline_pages)) || bypass_pages
+        || index.orphans || index.pages < paged_index::max_install_nodes)
     {
         return ordinary;
     }
@@ -2212,8 +2264,8 @@ std::size_t logged_session::state::group_budget(std::size_t budget) const
     std::size_t creates = 0;
     for (const auto& entry : records | std::views::take(2 * limit))
     {
-        if (!entry.groupable() || (entry.creation && ++creates > group_creates)
-            || count + entry.previous.size() > limit)
+        if ((rewrite && (!entry.overwrite || entry.ino != rewrite_ino)) || !entry.groupable()
+            || (entry.creation && ++creates > group_creates) || count + entry.previous.size() > limit)
         {
             break;
         }
@@ -2743,6 +2795,10 @@ void logged_session::state::rebase(
     valid(released_units <= reference_units);
     reference_units -= released_units;
     referenced -= released_references;
+    if (!referenced)
+    {
+        rewrite_ino = rewrite_end = rewrite_until = 0;
+    }
     const auto pages = capacity_pages - space.free_pages - released_pages;
     const auto slots = capacity_slots - space.free_slots - released_slots;
     copies -= released_copies;
@@ -3287,7 +3343,20 @@ void logged_session::state::submit(
         }
         else
         {
+            const auto dirty_before = direct ? heat->size() : 0;
             apply(space.visible + 1, tx.type, frame, images, payload);
+            if (request_mutex && direct && count == 0 && tx.result.size == tx.old_size
+                && reference_cost(records.back().direct_pages, tx.direct.size()) < records.back().direct_pages
+                && heat->size() < dirty_before)
+            {
+                const auto end = tx.offset + tx.length;
+                if (rewrite_ino != tx.result.ino || stamp >= rewrite_until || end > rewrite_end)
+                {
+                    rewrite_ino = tx.result.ino;
+                    rewrite_end = end;
+                    rewrite_until = stamp + 200;
+                }
+            }
         }
         // Smooth the body transfer for mounted overwrite bursts only.
         // No part of a group containing an unflushed native reference

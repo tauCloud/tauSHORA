@@ -81,6 +81,9 @@ public:
         // can spend the remainder on a partial stripe.
         std::size_t max_pages = SIZE_MAX;
         bool sort_writes = true;
+        // A grouped trial cannot carry a partial stripe or isolated
+        // second touches. Retain repeated, active rewrites.
+        bool wide = false;
     };
 
     struct readiness
@@ -116,8 +119,12 @@ public:
     std::size_t size() const;
     std::size_t hot_pages() const;
     std::size_t pinned_pages() const;
-    // Total and hot pages for a whole inode, from subtree summaries.
-    std::pair<std::size_t, std::size_t> counts(std::uint64_t ino) const;
+    // Total and hot pages in a half-open range, from subtree summaries.
+    std::pair<std::size_t, std::size_t> counts(
+        std::uint64_t ino,
+        std::uint64_t first = 0,
+        std::uint64_t end = UINT64_MAX
+    ) const;
     std::optional<page> find(key id, std::uint64_t now_ms) const;
 
     // Supply the recorded first dirty time when replay starts mid-life.
