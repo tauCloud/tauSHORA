@@ -2,12 +2,15 @@
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
+#include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <set>
+#include <thread>
 
 namespace tau::shora::test
 {
@@ -1046,6 +1049,176 @@ void during_fill(fixture& disk, std::function<void()> hint, const std::function<
     check(!stalled, "request waited for a member read");
 }
 
+byte_buffer demand_read(
+    session& fs,
+    std::unique_lock<std::mutex>& guard,
+    std::uint64_t ino,
+    std::size_t at,
+    std::size_t length
+)
+{
+    session::demand work;
+    for (;;)
+    {
+        try
+        {
+            return fs.read(ino, at, length, &work);
+        }
+        catch (const session::demand::miss&)
+        {
+            guard.unlock();
+            work.fetch();
+            guard.lock();
+        }
+    }
+}
+
+void demand_retries()
+{
+    fixture disk(2_MiB);
+    std::mutex mutex;
+    auto fs = disk.open();
+    fs.enable_pipeline(mutex);
+    const auto ino = disk.ino;
+    during_fill(
+        disk,
+        [&]
+        {
+            std::unique_lock guard(mutex);
+            check(demand_read(fs, guard, ino, 0, 1_MiB) == payload(0, 1_MiB), "lost open orphan");
+        },
+        [&]
+        {
+            const std::scoped_lock guard(mutex);
+            fs.unlink("large", shora_fs::root, true);
+        }
+    );
+
+    // Damage both copies only during unlocked I/O. The ordinary
+    // path must eventually finish without admitting either bad shard.
+    session::demand work;
+    std::unique_lock guard(mutex);
+    unsigned failures = 0;
+    for (;;)
+    {
+        try
+        {
+            check(fs.read(ino, 1_MiB, page, &work) == payload(1_MiB, page), "unverified demand");
+            break;
+        }
+        catch (const session::demand::miss&)
+        {
+            guard.unlock();
+            const auto before = fs.read_stats().member_reads;
+            for (auto& lane : disk.lanes)
+            {
+                lane->bad_shard = true;
+            }
+            work.fetch();
+            for (auto& lane : disk.lanes)
+            {
+                lane->bad_shard = false;
+            }
+            failures += fs.read_stats().member_reads != before;
+            check(failures <= 4, "unbounded demand retries");
+            guard.lock();
+        }
+    }
+    check(failures == 4 && !fs.read_stats().inflight_bytes, "premature guarded retry");
+    check(fs.read_stats().guarded_reads == 1, "guarded demand not counted");
+}
+
+void demand_model()
+{
+    constexpr auto size = 8_MiB;
+    fixture disk(size);
+    std::mutex mutex;
+    auto fs = disk.open({2, 4});
+    fs.enable_pipeline(mutex);
+    const auto ino = disk.ino;
+    auto model = payload(0, size);
+    const auto compare = [&](std::size_t at, std::size_t length)
+    {
+        std::unique_lock guard(mutex);
+        const auto reply = demand_read(fs, guard, ino, at, length);
+        // Compare at final admission, including the current EOF.
+        const auto start = std::min(at, model.size());
+        const auto expected = std::span(model).subspan(start, std::min(length, model.size() - start));
+        check(std::ranges::equal(reply, expected), "stale logged demand");
+    };
+    const auto install = [&](std::unique_lock<std::mutex>& guard)
+    {
+        fs.sync();
+        while (fs.stats().applied < fs.stats().committed)
+        {
+            fs.background_step(guard, session::batch_pages, true);
+        }
+    };
+    during_fill(
+        disk,
+        [&] { compare(0, 1_MiB); },
+        [&]
+        {
+            std::unique_lock guard(mutex);
+            fs.punch_hole(ino, page, 2 * page);
+            std::ranges::fill(std::span(model).subspan(page, 2 * page), 0);
+            fs.rename("large", "new");
+            fs.drop_installed(ino);
+            install(guard);
+        }
+    );
+
+    std::vector<std::future<void>> readers;
+    readers.reserve(4);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        readers.push_back(
+            std::async(
+                std::launch::async,
+                [&, i]
+                {
+                    std::mt19937 rng(620 + i);
+                    for (unsigned j = 0; j < 80; ++j)
+                    {
+                        compare(rng() % size, 128_KiB + rng() % (1_MiB - 128_KiB));
+                    }
+                }
+            )
+        );
+    }
+    std::mt19937 rng(720); // NOLINT(bugprone-random-generator-seed) Repeatable edits.
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        std::unique_lock guard(mutex);
+        for (unsigned j = 0; j < 8; ++j)
+        {
+            const auto at = rng() % (size / page) * page;
+            const byte_buffer data(page, 1 + rng() % 255);
+            fs.write(ino, at, data);
+            model.resize(std::max(model.size(), at + page));
+            std::ranges::copy(data, model.data() + at);
+        }
+        const auto end = size / 2 + rng() % (size / 2);
+        fs.truncate(ino, end);
+        model.resize(end);
+        install(guard);
+    }
+    for (auto& reader : readers)
+    {
+        reader.get();
+    }
+    // A queued refill keeps its charge until its own I/O ends.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (fs.read_stats().inflight_bytes && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(!fs.read_stats().inflight_bytes, "leaked read budget");
+    fs.unlink("new", shora_fs::root, true);
+    compare(0, 1_MiB);
+    check(fs.read(ino, 0, size) == model, "installed read disagrees with model");
+}
+
 // Many sorted packs on a folded tree. A single window needs more
 // than 1,024 cold pages even with only 32 turns.
 void cold_fragmented_scan()
@@ -1145,6 +1318,42 @@ void cold_fragmented_scan()
         check(fs.read_stats().fragments.outcomes[fragment_stats::filled] == 1, "gave up on a damaged replica");
     }
     media.pages = healthy;
+    // Together the shards behind these reads exceed the shared cache.
+    // Each request has to keep its verified parts, or they evict each
+    // other until all of them fall back to I/O under the guard.
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        std::array<session::demand, 20> work;
+        std::array<bool, work.size()> done{};
+        while (!std::ranges::all_of(done, std::identity{}))
+        {
+            for (std::size_t i = 0; i < work.size(); ++i)
+            {
+                if (done[i])
+                {
+                    continue;
+                }
+                try
+                {
+                    const auto at = (9 * i % work.size() * 9 + 5) * 1_MiB;
+                    const auto bytes = fs.read(disk.ino, at, 1_MiB, &work[i]);
+                    check(std::ranges::equal(bytes, std::span(expected).subspan(at, 1_MiB)), "bad scattered demand");
+                    done[i] = true;
+                }
+                catch (const session::demand::miss&)
+                {
+                    guard.unlock();
+                    work[i].fetch();
+                    guard.lock();
+                }
+            }
+        }
+        std::cout << "  scattered member MiB " << fs.read_stats().member_read_bytes / 1_MiB << " guarded "
+                  << fs.read_stats().guarded_reads << '\n';
+        check(!fs.read_stats().guarded_reads, "scattered demand held the guard");
+    }
     auto fs = disk.open({4, 16});
     fs.configure_scans({.target = size});
     fs.enable_pipeline(mutex);
@@ -1507,7 +1716,7 @@ void fragmented_scan()
         const auto mirror = disk.lanes[2]->reads;
         const auto at = 3_MiB + page;
         check(
-            std::ranges::equal(fs.read(ino, at, page), std::span(expected).subspan(at, page)),
+            std::ranges::equal(demand_read(fs, guard, ino, at, page), std::span(expected).subspan(at, page)),
             "mirror recovery failed"
         );
         const auto stats = fs.read_stats();
@@ -1808,7 +2017,7 @@ void scan_remap()
     check(fs.read_stats().member_reads > calls, "demand joined an obsolete refill");
 }
 
-void relocation(bool direct)
+void relocation(bool direct, bool demand)
 {
     // One full logical zone. Move its last quarter and release it
     // while a reader still holds the old physical band.
@@ -1830,11 +2039,27 @@ void relocation(bool direct)
     {
         fs.drain();
     }
+    std::mutex mutex;
+    std::function<void()> fill;
+    if (demand)
+    {
+        fs.enable_pipeline(mutex);
+        fill = [&]
+        {
+            std::unique_lock guard(mutex);
+            check(demand_read(fs, guard, ino, start, 512_KiB) == payload(start, 512_KiB), "stale relocated range");
+        };
+    }
+    else
+    {
+        fill = fs.prepare_read_hint(ino, start, page);
+    }
     during_fill(
         disk,
-        fs.prepare_read_hint(ino, start, page),
+        std::move(fill),
         [&]
         {
+            const std::scoped_lock guard(mutex);
             if (direct)
             {
                 // This fill obtained its band pin via the reference,
@@ -1850,7 +2075,7 @@ void relocation(bool direct)
     );
     const auto before = fs.read_stats().member_reads;
     check(fs.read(ino, start, page) == payload(start, page), "bad relocated data");
-    check(fs.read_stats().member_reads > before, "hit retired band");
+    check(demand || fs.read_stats().member_reads > before, "hit retired band");
     bool reset = false;
     disk.lanes.front()->before_manage = [&](auto zone, auto op) { reset |= zone == 0 && op == zone_op::reset; };
     fs.zero_range(ino, 0, 2_MiB, true);
@@ -1870,6 +2095,8 @@ void logged_read_tests()
         installed_lap();
         installed_reuse();
         installed_model();
+        demand_retries();
+        demand_model();
         fragmented_scan();
         cold_fragmented_scan();
         intervals();
@@ -1877,8 +2104,11 @@ void logged_read_tests()
         checkpoint();
         remap();
         scan_remap();
-        relocation(false);
-        relocation(true);
+        for (bool demand : {false, true})
+        {
+            relocation(false, demand);
+            relocation(true, demand);
+        }
         metadata_gc();
         for (auto prefix : {4_KiB, 60_KiB, 64_KiB, 68_KiB, 340_KiB})
         {

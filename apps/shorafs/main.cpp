@@ -236,8 +236,7 @@ void callbacks<
     auto* fair = state.fair;
     if constexpr (State::logged && op == cli::request_op::read)
     {
-        // A synchronous refill holds the guard. Keep a scan worker
-        // from repeatedly retaking it ahead of older large reads.
+        // Keep a returning reader behind older large requests.
         if (!fair && state.parallel_reads && range.length >= 128_KiB)
         {
             fair = &state.large_reads;
@@ -366,7 +365,7 @@ void callbacks<
                     }
                 }
                 auto hint = image ? nullptr : state.fs.prepare_read_hint(range.ino, range.offset, range.length);
-                if (image || hint)
+                if (hint || (image && !image->resident()))
                 {
                     // A native hint only warms the cache. Revalidate any
                     // inline page against its absolute position and LSN.
@@ -376,10 +375,7 @@ void callbacks<
                         sample.unlocked = monotonic_ns();
                     }
                     hold.unlock();
-                    if (!image || !image->resident())
-                    {
-                        cli::yield_receiver();
-                    }
+                    cli::yield_receiver();
                     if (image)
                     {
                         image->fetch();
@@ -413,25 +409,27 @@ void callbacks<
                     {
                         sample.ready = monotonic_ns();
                     }
-                    // Revalidate after any intervening transaction. The
-                    // ordinary window and read callbacks run exactly once.
                     state.fs.require_live();
                     if (interrupted())
                     {
                         reject(EINTR);
                         return;
                     }
-                    if constexpr (State::logged)
+                }
+                else if (image)
+                {
+                    // A resident fetch only checks the CRC of one held page.
+                    image->fetch();
+                }
+                if constexpr (State::logged)
+                {
+                    if (auto bytes = image ? image->finish() : nullptr)
                     {
-                        if (auto bytes = image ? image->finish() : nullptr)
-                        {
-                            state.maintenance.request(hold, [&] { state.fs.touch_access(range.ino); });
-                            timer.stop();
-                            hold.unlock();
-                            sample.reply =
-                                fuse_reply_buf(req, reinterpret_cast<const char*>(bytes->data()), bytes->size());
-                            return;
-                        }
+                        state.maintenance.request(hold, [&] { state.fs.touch_access(range.ino); });
+                        timer.stop();
+                        hold.unlock();
+                        sample.reply = fuse_reply_buf(req, reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                        return;
                     }
                 }
             }
@@ -444,6 +442,8 @@ void callbacks<
             return;
         }
         state.start_trace(entered);
+        constexpr bool demand = op == cli::request_op::read || op == cli::request_op::write;
+        std::conditional_t<State::logged && demand, logged_session::demand, std::nullptr_t> work{};
         const auto invoke = [&]
         {
             if constexpr (op >= cli::request_op::lookup)
@@ -457,12 +457,72 @@ void callbacks<
                 {
                     capture.emplace(sample.path);
                 }
-                sample.reply = fn(state, reject);
+                if constexpr (demand)
+                {
+                    logged_session::demand* plan = nullptr;
+                    if constexpr (State::logged)
+                    {
+                        if (state.parallel_reads && state.fs.writable())
+                        {
+                            plan = &work;
+                        }
+                    }
+                    sample.reply = fn(state, reject, plan);
+                }
+                else
+                {
+                    sample.reply = fn(state, reject);
+                }
             }
         };
         if constexpr (State::logged)
         {
-            state.maintenance.request(hold, invoke);
+            if constexpr (demand)
+            {
+                for (;;)
+                {
+                    try
+                    {
+                        state.maintenance.request(hold, invoke);
+                        break;
+                    }
+                    catch (const logged_session::demand::miss&)
+                    {
+                        // No cache token, inode, write plan or handle survives.
+                        const auto start = stats ? monotonic_ns() : 0;
+                        hold.unlock();
+                        cli::yield_receiver();
+                        work.fetch();
+                        const auto done = stats ? monotonic_ns() : 0;
+                        auto turn = done;
+                        hold = acquire(
+                            [&]
+                            {
+                                if (stats)
+                                {
+                                    turn = monotonic_ns();
+                                }
+                            }
+                        );
+                        if (stats)
+                        {
+                            sample.fetch_ns += done - start;
+                            sample.requeue_ns += turn - done;
+                            sample.relock_ns += monotonic_ns() - turn;
+                        }
+                        if (!hold || interrupted())
+                        {
+                            reject(EINTR);
+                            return;
+                        }
+                        state.fs.require_live();
+                    }
+                }
+            }
+            else
+            {
+                state.maintenance.request(hold, invoke);
+            }
             if constexpr (op == cli::request_op::sync)
             {
                 timer.stop();
@@ -1444,7 +1504,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
         };
         request<cli::request_op::read>(
             req,
-            [&](mount_state& state, auto reject)
+            [&](mount_state& state, auto reject, [[maybe_unused]] logged_session::demand* work)
             {
                 if (off < 0)
                 {
@@ -1463,7 +1523,14 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     fi->fh,
                     off,
                     n,
-                    [&](std::size_t length) { return state.fs.read(ino, off, length); },
+                    [&](std::size_t length)
+                    {
+                        if constexpr (mount_state::logged)
+                        {
+                            return state.fs.read(ino, off, length, work);
+                        }
+                        return state.fs.read(ino, off, length);
+                    },
                     [&](std::span<const std::uint8_t> bytes)
                     {
                         state.fs.touch_access(ino);
@@ -1488,7 +1555,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
         page_write page{{reinterpret_cast<const std::uint8_t*>(buf), n}, ino, off};
         request<cli::request_op::write>(
             req,
-            [&](mount_state& state, auto reject)
+            [&](mount_state& state, auto reject, [[maybe_unused]] logged_session::demand* work)
             {
                 if (off < 0)
                 {
@@ -1530,7 +1597,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     }
                     else
                     {
-                        state.fs.write(ino, off, bytes, buffered);
+                        state.fs.write(ino, off, bytes, buffered, nullptr, work);
                     }
                 }
                 else
@@ -1932,8 +1999,8 @@ void report_reads(const stripe_read_stats& reads)
     std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)" << reads.cache_hits
               << R"(,"stripe_member_read_bytes":)" << reads.member_read_bytes << R"(,"scan_refills":)"
               << reads.scan_refills << R"(,"overlapping_refills":)" << reads.overlapping_refills
-              << R"(,"fragment_windows":)" << reads.fragment_windows << R"(,"fragment_peak_bytes":)"
-              << reads.fragment_peak_bytes;
+              << R"(,"guarded_reads":)" << reads.guarded_reads << R"(,"fragment_windows":)" << reads.fragment_windows
+              << R"(,"fragment_peak_bytes":)" << reads.fragment_peak_bytes;
 }
 
 void begin_report(const frontend_options& frontend, const array_options& options)

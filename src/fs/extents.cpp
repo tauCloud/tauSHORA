@@ -1,4 +1,5 @@
 #include <tau/shora/fs/shora_fs.hpp>
+#include "../array/read_plan.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -83,14 +84,17 @@ void shora_fs::validate_extent(const extent& run, const stripe_zone_report& zone
     );
 }
 
-byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::size_t size) const
+byte_buffer shora_fs::fetch_range(
+    const extent& run,
+    std::size_t first,
+    std::size_t size,
+    stripe_array::read_plan* plan
+) const
 {
     validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
-    auto bytes = array_.read_volume(
-        volume_,
-        run.lba + first / array_.block_size(),
-        static_cast<std::uint32_t>(size / array_.block_size())
-    );
+    const auto lba = run.lba + first / array_.block_size();
+    auto bytes = plan ? plan->read(array_, volume_, lba, size)
+                      : array_.read_volume(volume_, lba, static_cast<std::uint32_t>(size / array_.block_size()));
     const bool full = first == 0 && size == run.physical();
     const auto initial = full ? 0 : run.prefixes.at(first / page);
     const auto expected = full ? run.crc : run.prefixes.at((first + size) / page);

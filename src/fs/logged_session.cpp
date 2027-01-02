@@ -1,4 +1,5 @@
 #include <tau/shora/device/member_phase.hpp>
+#include "../array/read_plan.hpp"
 #include "logged_state.hpp"
 #include "ownership.hpp"
 
@@ -3769,7 +3770,12 @@ void logged_session::state::namespace_edit(transaction tx, items frame)
     }
 }
 
-byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset, std::size_t length) const
+byte_buffer logged_session::state::read(
+    const inode& node,
+    std::uint64_t offset,
+    std::size_t length,
+    stripe_array::read_plan* plan
+) const
 {
     require(!node.info.directory, errc::invalid, "not a regular file");
     if (offset >= node.info.size || !length)
@@ -3793,7 +3799,10 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
                 if (!hole && offset < node.base_end)
                 {
                     const auto n = std::min(next, node.base_end) - offset;
-                    const auto bytes = physical(node).read(node.info.ino, offset, n);
+                    const auto& fs = physical(node);
+                    const auto bytes =
+                        plan ? fs.read_tree(fs.nodes_.at(node.info.ino), offset, offset + n, nullptr, plan)
+                             : fs.read(node.info.ino, offset, n);
                     require(bytes.size() == n, errc::io, "short shoraFS base read");
                     std::ranges::copy(bytes, dest.begin());
                 }
@@ -3815,8 +3824,16 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
                 }
                 else
                 {
-                    const auto bytes = physical(node).fetch_range(run, first - run.offset, stop - first);
-                    std::ranges::copy(std::span(bytes).subspan(offset - first, n), dest.begin());
+                    try
+                    {
+                        const auto bytes = physical(node).fetch_range(run, first - run.offset, stop - first, plan);
+                        std::ranges::copy(std::span(bytes).subspan(offset - first, n), dest.begin());
+                    }
+                    catch (const stripe_array::page_probe::miss&)
+                    {
+                        // Collect the other direct spans before handing off.
+                        valid(plan != nullptr);
+                    }
                 }
                 dest = dest.subspan(n);
                 offset += n;
@@ -3835,6 +3852,10 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
     {
         failed = true;
         throw;
+    }
+    if (plan)
+    {
+        plan->check(end - size);
     }
     return out;
 }
@@ -3964,10 +3985,33 @@ catch (const std::bad_alloc&)
     return {};
 }
 
-byte_buffer logged_session::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+stripe_array::read_plan* logged_session::plan(demand* work) const
+{
+    if (!work || work->exhausted_ || !state_->request_mutex)
+    {
+        return nullptr;
+    }
+    if (!work->plan_)
+    {
+        work->plan_ = std::make_shared<stripe_array::read_plan>(state_->array, state_->loading);
+    }
+    return work->plan_.get();
+}
+
+void logged_session::demand::fetch()
+{
+    if (plan_ && !plan_->fetch())
+    {
+        exhausted_ = true;
+        plan_->give_up();
+        plan_.reset();
+    }
+}
+
+byte_buffer logged_session::read(std::uint64_t ino, std::uint64_t offset, std::size_t length, demand* work) const
 {
     state::inode clean{};
-    return state_->read(state_->view(ino, clean), offset, length);
+    return state_->read(state_->view(ino, clean), offset, length, plan(work));
 }
 
 void logged_session::write(
@@ -3975,7 +4019,8 @@ void logged_session::write(
     std::uint64_t offset,
     std::span<const std::uint8_t> bytes,
     bool buffered,
-    const wl::prepared_page* prepared
+    const wl::prepared_page* prepared,
+    demand* work
 )
 {
     auto& s = *state_;
@@ -4065,7 +4110,7 @@ void logged_session::write(
             }
             else
             {
-                auto& image = images.emplace_back(s.read(node, at, page));
+                auto& image = images.emplace_back(s.read(node, at, page, plan(work)));
                 image.resize(page);
                 std::ranges::copy(part, image.data() + (start - at));
             }

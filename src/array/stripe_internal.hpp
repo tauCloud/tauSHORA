@@ -972,7 +972,7 @@ struct stripe_array::scan_refill
         return !cancelled && zone.logical == where.logical && zone.band == where.band
                && zone.generation == where.generation
                && ((begin < stop * stripe && end > offset)
-                   || (begin < (far + stop - first) * stripe && end > far * stripe));
+                   || (far && begin < (far + stop - first) * stripe && end > far * stripe));
     }
 };
 
@@ -1158,6 +1158,7 @@ struct stripe_array::read_state
     // under concurrent issue, like last_end. Never controls admission.
     std::array<std::atomic<unsigned>, 10> mirror_runs{};
     io::buffer_pool buffers;
-    mutable std::atomic<std::uint64_t> member_requests{0}, hits{0}, prefetched{0}, dropped{0}, degraded{0}, retries{0};
+    mutable std::atomic<std::uint64_t> member_requests{0}, hits{0}, prefetched{0}, dropped{0}, degraded{0}, retries{0},
+        guarded{0};
 };
 } // namespace tau::shora

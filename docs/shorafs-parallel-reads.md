@@ -63,8 +63,8 @@ the guard. File-cache hits, dirty pages, holes and bytes beyond the
 base file need no base data fill. An unaligned request can touch two pages.
 A packed checksum interval can span several shards.
 
-On either writable or read-only log mounts a whole aligned inline
-page can hold an immutable image across unlock. On a miss the callback
+For an aligned 4 KiB inline image in RAM, the callback checks the CRC
+and mapping in the first admission. On a miss the callback
 reads the aligned log range and tries the other leg on error or CRC
 mismatch. After reacquiring the guard it checks the current mapping,
 LSN and absolute byte position before accepting either data or failure.
@@ -84,8 +84,8 @@ visible inode. Only a matching reference reached from the current root
 can admit the page. Normal decoding checks the incarnation, index, slot,
 generation, CRC, level and prefix. The installer can retire a temporary
 reader and reuse the slot during I/O. After 16 metadata rounds or a failed
-hint the guarded read makes progress. The library needs the request mutex
-registered with `enable_pipeline` for these retries.
+hint the request proceeds to demand. The library needs the request
+mutex registered with `enable_pipeline` for these retries.
 
 Once the checksums are resident the daemon freezes them and pins the
 physical band through unlocked data I/O. Both readers share the verified
@@ -107,16 +107,49 @@ file mappings and proofs. A hint holds one pending page per path plus
 member handles. An unaligned request can prepare two paths.
 
 With parallel reads enabled, logged read callbacks of at least 128 KiB
-queue in arrival order among themselves. A reader finishing a synchronous
-refill can otherwise retake the guard ahead of older reads. An explicit
-`--fair-requests` or `--adaptive-requests` still selects the shared queue.
+queue in arrival order among themselves, including when they return
+from a fill. An explicit `--fair-requests` or `--adaptive-requests`
+still selects the shared queue.
 
-Only the guarded read supplies bytes. It resolves the current inode,
-EOF, holes and logged pages again, including edits made during installation.
-A sealed cache hit requires the current zone, generation, band, stripe,
-shard and expected CRC. The file proof still has to pass. A stale or
-failed fill can leave a guarded demand miss. The log commit, checkpoint
-verification and recovery rules are unchanged.
+### Cold demand
+
+On writable parallel log mounts, a miss after the optional point or
+stream hint takes the same route as an uncovered read. This works on
+all layouts. The old page of a partial WRITE uses the same path before
+submitting the transaction. Complete inline pages keep the image path.
+
+The request passes one `logged_session::demand` to each attempt. A miss
+unwinds to the callback boundary. Release the guard, call `fetch()` and
+repeat admission. Fetch batches missing file and native index pages
+separately. The next walk decodes them only against matching references
+from the current roots. Data reads pin the physical band and use frozen
+checksums. They join overlapping refills outside the guard and populate
+the existing verified shard cache. The read budget covers retained raw
+pages and the largest transfer. A worker releases its reservations before
+waiting for credit.
+
+Only a complete guarded walk supplies bytes. It resolves the handle,
+current inode, EOF, holes and logged pages again, including edits made
+during installation. A sealed cache hit requires the current zone,
+generation, band, stripe, shard and expected CRC. File proofs still have
+to pass. No partial reply or prepared transaction survives a miss.
+
+The request also keeps its own verified ranges until it is done. On a
+fragmented file each 4 KiB page can pull in a whole shard, so a few
+large reads exceed the shared cache and would evict one another on every
+retry. Each request keeps up to 4 MiB. Anything beyond that is charged
+to the read budget if there is room, and dropped before the request
+waits for credit. A kept range needs the same zone, band, generation
+and checksums as the current walk.
+
+Four data fills without progress or four failures to fetch or fit a
+batch lead to a guarded demand. The overall limit is 320 rounds for
+a request, allowing for separate file-cache runs and tree descents.
+Only the current mapping can establish a terminal read error. Log commit,
+checkpoint verification and recovery rules are unchanged. Request stats
+report unlocked demand time in `request_read_fetch_ns` and
+`request_write_fetch_ns`, separately from hint and guard time.
+`guarded_reads` counts the requests that gave up on unlocked I/O.
 
 ## Installed pages
 

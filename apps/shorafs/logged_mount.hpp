@@ -47,7 +47,7 @@ class logged_mount
     static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
 
-    file_cache::file snapshot(std::uint64_t ino);
+    file_cache::file snapshot(std::uint64_t ino, logged_session::demand* work = nullptr);
     void account(const logged_session::drain_result& result);
     void record_turn(logged_session::drain_result& result, std::uint64_t start, std::uint64_t cpu, const char* reason);
 
@@ -231,7 +231,12 @@ public:
         return session_.read_stats();
     }
 
-    byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length);
+    byte_buffer read(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::size_t length,
+        logged_session::demand* work = nullptr
+    );
 
     auto prepare_image(std::uint64_t ino, std::uint64_t offset) const
     {
@@ -243,7 +248,8 @@ public:
         std::uint64_t offset,
         std::span<const std::uint8_t> bytes,
         bool buffered,
-        const write_log::prepared_page* prepared = nullptr
+        const write_log::prepared_page* prepared = nullptr,
+        logged_session::demand* work = nullptr
     );
     void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);
     void zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size);

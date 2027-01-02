@@ -4,6 +4,7 @@
 #include <tau/shora/device/file_device.hpp>
 #include "../../apps/shorafs/logged_mount.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -461,6 +462,21 @@ ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int fla
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {
     trace_transfer(fd, 'R', size, offset);
+    // Cover every copy, including merged requests and recovery reads.
+    if (const auto* gate = std::getenv("SHORAFS_TEST_DEMAND");
+        gate && armed && !::access(gate, F_OK) && (size == 4096) == (std::getenv("SHORAFS_TEST_INDEX") != nullptr))
+    {
+        struct stat file{};
+        if (!::fstat(fd, &file)
+            && std::ranges::any_of(
+                members,
+                [&](const auto& member) { return file.st_dev == member.st_dev && file.st_ino == member.st_ino; }
+            ))
+        {
+            static std::once_flag once;
+            std::call_once(once, rendezvous);
+        }
+    }
     if (size == 65536 && std::getenv("SHORAFS_TEST_SLOW_READ"))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

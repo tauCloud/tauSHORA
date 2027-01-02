@@ -61,7 +61,21 @@ public:
         std::uint64_t offset,
         std::size_t length
     ) const;
-    byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+
+    // Optional callback-local work. On miss unwind the whole request,
+    // fetch without the guard, then retry under fresh admission.
+    class demand
+    {
+        friend class logged_session;
+        std::shared_ptr<stripe_array::read_plan> plan_;
+        bool exhausted_ = false;
+
+    public:
+        using miss = stripe_array::page_probe::miss;
+        void fetch();
+    };
+
+    byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length, demand* work = nullptr) const;
 
     file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
     file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
@@ -107,10 +121,11 @@ public:
         std::uint64_t offset,
         std::span<const std::uint8_t> bytes,
         bool buffered = false,
-        const write_log::prepared_page* prepared = nullptr
+        const write_log::prepared_page* prepared = nullptr,
+        demand* work = nullptr
     );
 
-    // Prepare and finish under the request guard. Fetch outside it.
+    // Prepare and finish under the guard. Fetch nonresident pages outside it.
     // A ticket cannot outlive the session. Empty completion means retry
     // through the current visible file, even if the old fetch failed.
     class image_read
@@ -287,6 +302,7 @@ public:
 
 private:
     friend class write_log_fence;
+    stripe_array::read_plan* plan(demand* work) const;
     shora_fs::tree_statistics open_tree_{};
     struct state;
     std::shared_ptr<state> state_;

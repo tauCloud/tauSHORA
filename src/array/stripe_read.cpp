@@ -2,6 +2,7 @@
 // lock held and the band pinned, parallel member reads through the io queues, the verified stripe cache,
 // read-ahead and the RAID10 copy choice.
 #include <tau/shora/array/stripe_array.hpp>
+#include "read_plan.hpp"
 #include "stripe_internal.hpp"
 
 #include <algorithm>
@@ -51,6 +52,20 @@ try
     const std::scoped_lock lock(mutex);
     auto* it = std::ranges::find_if(issuers, [](const issuer& slot) { return !slot.job; });
     if (stopping || it == issuers.end())
+    {
+        return false;
+    }
+    // An asynchronous near run may cover a preceding mirror run.
+    // Rewind this prediction until the earlier fill has published.
+    if (point_bytes
+        && std::ranges::any_of(
+            issuers,
+            [&](const issuer& slot)
+            {
+                const auto stripe = owner.stripe_bytes();
+                return slot.job && slot.job->overlaps(job->zone, job->offset, job->stop * stripe, stripe);
+            }
+        ))
     {
         return false;
     }
@@ -681,6 +696,7 @@ stripe_read_stats stripe_array::read_state::stats() const
     const std::scoped_lock lock(mutex);
     out.cached_bytes = held + fragment_held;
     out.fragment_windows = fragment_windows;
+    out.guarded_reads = guarded;
     out.fragment_peak_bytes = fragment_peak_bytes;
     return out;
 }
@@ -766,7 +782,13 @@ std::uint32_t stripe_array::read_copy(
     return reads_->last_end[primary] == at || stripe % 2 == 0 ? primary : replica;
 }
 
-void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const
+void stripe_array::read_segment(
+    std::uint32_t index,
+    std::uint64_t start,
+    std::span<std::uint8_t> out,
+    bool held,
+    read_plan* plan
+) const
 {
     // After this many redone attempts, one keeps L4 shared across its I/O (as before S1-15), so a zone reset
     // or remapped again and again cannot starve a read.
@@ -827,6 +849,18 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             seen = view(index, start, out.size(), &pin);
             const auto sealed = checked_mul(stripe_count(seen.zone), stripe_size);
             end = std::min({start + out.size(), seen.valid, std::max(sealed, start)});
+            const auto lo = start / stripe_size;
+            const auto hi = end > start ? (end - 1) / stripe_size + 1 : lo;
+            auto snapshot = [&](auto& target, std::size_t first, std::size_t last)
+            {
+                target.reserve(target.size() + (last - first) * members);
+                for (auto s = first; s < last; ++s)
+                {
+                    const auto stripe = stripe_checksums(seen.zone, s, plan ? &plan->stripes : nullptr);
+                    target.insert(target.end(), stripe.begin(), stripe.end());
+                }
+            };
+            snapshot(sums, lo, hi);
             // Validating a warm log point must not start a second
             // member batch under the guard. Keep training on misses
             // and on stream prefetches, even for short scan requests.
@@ -859,15 +893,30 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                 const bool join = layout == raid_layout::stripe
                                   || (options_.join_raid6_reads && format_version_ == native_format_version_v9
                                       && layout == raid_layout::raid6);
-                std::tie(from, to) = reads_->advance(
-                    base + start,
-                    base + start + out.size(),
-                    base + sealed,
-                    stripe_size,
-                    layout == raid_layout::raid10,
-                    join,
-                    mirror
-                );
+                if (plan && plan->ahead && plan->ahead->next == base + start + out.size()
+                    && plan->ahead->to <= base + sealed)
+                {
+                    const auto saved = *plan->ahead;
+                    plan->ahead.reset();
+                    if (reads_->charge(saved.to - saved.from))
+                    {
+                        from = saved.from;
+                        to = saved.to;
+                        mirror = {saved.stripes, saved.paired, false};
+                    }
+                }
+                else
+                {
+                    std::tie(from, to) = reads_->advance(
+                        base + start,
+                        base + start + out.size(),
+                        base + sealed,
+                        stripe_size,
+                        layout == raid_layout::raid10,
+                        join,
+                        mirror
+                    );
+                }
                 release.charged = to - from;
                 if (to != from)
                 {
@@ -875,18 +924,6 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                     ahead_end = static_cast<std::size_t>((to - base + stripe_size - 1) / stripe_size);
                 }
             }
-            const auto lo = start / stripe_size;
-            const auto hi = end > start ? (end - 1) / stripe_size + 1 : lo;
-            auto snapshot = [&](auto& target, std::size_t first, std::size_t last)
-            {
-                target.reserve(target.size() + (last - first) * members);
-                for (auto s = first; s < last; ++s)
-                {
-                    const auto stripe = stripe_checksums(seen.zone, s);
-                    target.insert(target.end(), stripe.begin(), stripe.end());
-                }
-            };
-            snapshot(sums, lo, hi);
             // Feed both heads consecutive runs over many refills. While one
             // reads the first span, its mirror reads the following span into
             // cache. Never fetch across the sealed boundary or a zone change.
@@ -926,7 +963,7 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                 };
                 try
                 {
-                    if (mirror.pipeline && mirror.paired && extra == ahead_end - ahead)
+                    if (plan || (mirror.pipeline && mirror.paired && extra == ahead_end - ahead))
                     {
                         refill = std::make_unique<scan_refill>();
                         refill->zone = seen.zone;
@@ -944,6 +981,11 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                         snapshot(sums, hi, std::max(hi, ahead_end));
                         snapshot(sums, mirror_start, mirror_start + extra);
                     }
+                }
+                catch (const page_probe::miss&)
+                {
+                    plan->ahead = {base + start + out.size(), from, to, mirror.stripes, mirror.paired};
+                    throw;
                 }
                 catch (const error&)
                 {
@@ -978,6 +1020,11 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         if (!seen.bytes.empty())
         {
             std::ranges::copy(seen.bytes, out.begin() + static_cast<std::ptrdiff_t>(seen.from - start));
+        }
+        if (plan)
+        {
+            plan->probe(seen.zone, start, out.first(end - start), std::move(sums));
+            return;
         }
         bool done = false;
         try
@@ -1313,7 +1360,8 @@ void stripe_array::read_sealed(
     std::size_t mirror_start,
     std::span<const std::uint32_t> sums,
     std::span<const std::size_t> hint,
-    const scan_refill* refill
+    const scan_refill* refill,
+    bool fill
 ) const
 {
     const auto& config = store_.config();
@@ -1328,7 +1376,7 @@ void stripe_array::read_sealed(
     const bool caching = reads.limit >= unit_;
     // A page can require a full checksum interval, including several
     // complete shards on arrays with small units.
-    const bool retain = options_.retain_single_shards && (out.size() <= 64_KiB || out.size() == unit_);
+    const bool retain = fill || (options_.retain_single_shards && (out.size() <= 64_KiB || out.size() == unit_));
     // The first shard of a full request can also be the checksum
     // interval at the end of its predecessor. Either can arrive first.
     // Without such suffixes a retained edge would only displace refills.
@@ -1471,8 +1519,8 @@ void stripe_array::read_sealed(
         runs.push_back({i, 1, {}});
     }
     // Reads change nothing the store guards; its engine is shared by every queue user.
-    auto& engine = (!hint.empty() || refill) && reads.logged_fills ? *reads.logged_fills
-                                                                   : const_cast<checkpoint_store&>(store_).io();
+    auto& engine = (fill || !hint.empty() || refill) && reads.logged_fills ? *reads.logged_fills
+                                                                           : const_cast<checkpoint_store&>(store_).io();
     io::batch batch(engine);
     for (auto& r : runs)
     {
@@ -1494,6 +1542,11 @@ void stripe_array::read_sealed(
     }
     reads.member_requests += runs.size();
     reads.member_bytes += wants.size() * unit_;
+    // Logged demand reserved its largest batch before issue.
+    if (fill)
+    {
+        demand = 0;
+    }
     reads.inflight += demand;
     if (refill && !runs.empty())
     {
@@ -1602,7 +1655,7 @@ void stripe_array::read_sealed(
                     crc,
                     shard,
                     policy,
-                    !hint.empty() && reads.logged_fills,
+                    fill || (!hint.empty() && reads.logged_fills),
                     refill
                 );
                 reads.prefetched += w.length == 0 ? 1 : 0;
@@ -1657,6 +1710,22 @@ void stripe_array::read_sealed(
             throw;
         }
         record(false);
+        if (fill)
+        {
+            for (std::uint32_t d = 0; d < k; ++d)
+            {
+                const auto shard = std::span(data).subspan(std::size_t{d} * unit_, unit_);
+                const auto crc = sums[(s - lo) * members + physical_slot(s, d)];
+                require(crc32c(shard) == crc, errc::corrupt, "bad reconstructed shard");
+                reads.insert(
+                    {zone.logical, zone.band, d, zone.generation, s},
+                    crc,
+                    shard,
+                    read_state::admission::demand,
+                    true
+                );
+            }
+        }
         const auto from = std::max<std::uint64_t>(offset, s * stripe_size);
         const auto to = std::min<std::uint64_t>(end, (s + 1) * stripe_size);
         std::copy_n(

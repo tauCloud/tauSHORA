@@ -555,7 +555,12 @@ struct logged_session::state
     fragment_stats::result fill_scan(scan_stream& stream, scan_job& job);
     std::function<void()> hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe* probe) const;
     void fill_hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe& pages) const;
-    byte_buffer read(const inode& node, std::uint64_t offset, std::size_t length) const;
+    byte_buffer read(
+        const inode& node,
+        std::uint64_t offset,
+        std::size_t length,
+        stripe_array::read_plan* plan = nullptr
+    ) const;
     file add(bool directory, const key& name, std::optional<attributes> initial);
     void remove(bool directory, const key& name, bool keep = false);
     bool mapped(const inode& node, std::uint64_t offset) const;

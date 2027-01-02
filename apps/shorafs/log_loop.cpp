@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -218,7 +219,7 @@ class receivers
     {
         receivers& pool;
         std::condition_variable turn;
-        bool active = false;
+        bool active = false, reading = false;
         fuse_buf buffer = empty_buffer;
 
         explicit worker(receivers& owner)
@@ -253,6 +254,15 @@ class receivers
     int result_ = 0;
     std::unique_ptr<write_queue> queue_;
 
+    struct deferred_read
+    {
+        std::vector<unsigned char> bytes;
+        bool point;
+    };
+
+    std::deque<deferred_read> deferred_;
+    unsigned readers_ = 0, limit_ = 0, at_receive_ = 0;
+
     // Only the receiver touches these. Save complete FSYNC packets before
     // libfuse creates a request. Let already readable small writes join the
     // cut. Bound the lookahead even with a permanently readable queue.
@@ -273,6 +283,10 @@ class receivers
         pass_receiver = nullptr;
         std::scoped_lock lock(pool.mutex_);
         self.active = false;
+        if (self.reading)
+        {
+            ++pool.readers_;
+        }
         if (pool.idle_.empty())
         {
             // The first finisher takes the turn, even if all workers
@@ -337,6 +351,48 @@ class receivers
         }
     }
 
+    // Leave a receiver for writes, sync and FORGET. At saturation copy
+    // the packet before libfuse creates a request. A finishing reader
+    // takes the next packet even if reception is asleep or has ended.
+    void read_packet(fuse_buf& buf, bool point)
+    {
+        // Only the receiver can increase the count, and only on handoff.
+        // A resident image needs no pool lock.
+        const auto cap = !point && limit_ > 1 ? limit_ - 1 : limit_;
+        if (at_receive_ >= cap)
+        {
+            const std::scoped_lock lock(mutex_);
+            at_receive_ = readers_;
+            if (at_receive_ >= cap)
+            {
+                const auto* data = static_cast<const unsigned char*>(buf.mem);
+                deferred_.push_back({{data, data + buf.size}, point});
+                return;
+            }
+        }
+        current->reading = true;
+        fuse_session_process_buf(session_, &buf);
+        current->reading = !current->active;
+    }
+
+    void finish_read(std::unique_lock<std::mutex>& lock)
+    {
+        // The last point slot may pass directly to another point.
+        while (!deferred_.empty() && (readers_ < limit_ || limit_ == 1 || deferred_.front().point))
+        {
+            auto saved = std::move(deferred_.front().bytes);
+            deferred_.pop_front();
+            lock.unlock();
+            fuse_buf packet = empty_buffer;
+            packet.mem = saved.data();
+            packet.size = saved.size();
+            fuse_session_process_buf(session_, &packet);
+            lock.lock();
+        }
+        --readers_;
+        current->reading = false;
+    }
+
     void dispatch(fuse_buf& buf)
     {
         const auto* in = static_cast<const fuse_in_header*>(buf.mem);
@@ -366,6 +422,20 @@ class receivers
                 && !(buf.flags & FUSE_BUF_IS_FD))
             {
                 std::swap(buf, following_);
+                return;
+            }
+        }
+        if (op == FUSE_READ && buf.size == sizeof(fuse_in_header) + sizeof(fuse_read_in))
+        {
+            read_packet(buf, reinterpret_cast<const fuse_read_in*>(in + 1)->size == 4096);
+            return;
+        }
+        if (op == FUSE_WRITE && buf.size >= sizeof(fuse_in_header) + sizeof(fuse_write_in))
+        {
+            const auto* write = reinterpret_cast<const fuse_write_in*>(in + 1);
+            if (write->offset % 4096 || write->size % 4096 || (write->flags & O_APPEND))
+            {
+                read_packet(buf, false);
                 return;
             }
         }
@@ -529,10 +599,15 @@ class receivers
             }
             vacant_ = false;
             self.active = true;
+            at_receive_ = readers_; // Upper bound for this receive turn.
             lock.unlock();
             const int error = receive(self);
             pass_receiver = nullptr;
             lock.lock();
+            if (self.reading)
+            {
+                finish_read(lock);
+            }
             if (self.active)
             {
                 stop(error);
@@ -563,6 +638,7 @@ public:
                 return -errno;
             }
         }
+        limit_ = workers - 1;
         std::vector<std::jthread> spares;
         try
         {

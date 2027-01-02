@@ -32,11 +32,18 @@ barriers can still stall the queue.
 The shared loop defaults to `--log-receivers 1`. With
 `--log-receivers 2` an extra thread can receive queued direct 4 KiB
 writes, copy pages and compute CRCs. It stops at the first other
-packet or a full 16-entry queue. Only the dispatch thread processes
-packets, in receive order. It can keep the guard for up to 16 ready
+packet or a full 16-entry queue. The dispatch thread processes the
+prepared writes in order. It can keep the guard for up to 16 ready
 writes and sends each success reply after unlocking. A handoff ends
 the batch. Fair queuing, tracing and request stats keep individual
 guard acquisitions. No second receiver runs during FSYNC lookahead.
+
+The shared loop leaves one worker for reception, full-page writes,
+FSYNC and FORGET. With at least three workers it also reserves room
+for a 4 KiB READ ahead of large reads and partial writes. At saturation
+it saves excess read and partial-write packets before libfuse creates
+requests. A finishing reader drains those packets even after reception
+stops. Each request resolves its handle and visible data at admission.
 
 A file FSYNC can look ahead through at most 32 packets including itself.
 Only immediately readable small WRITEs and file FSYNCs join the burst.
@@ -152,6 +159,8 @@ built with `-Denable-custom-io=true`.
 bin=bld/linux/x86_64/release
 testdir=tests/integration
 python3 -B "$testdir/shorafs-workers.py" "$bin" --check
+python3 -B "$testdir/shorafs-demand.py" "$bin"
+python3 -B "$testdir/shorafs-demand.py" "$bin" --bench "$old_bin" --runs 15
 python3 -B "$testdir/shorafs-receivers.py" "$bin" --receivers 2
 python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --receivers 2 --senders 1,8
 python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --cpu --count 3072
@@ -161,6 +170,13 @@ python3 -B "$testdir/shorafs-workers.py" "$bin" --before "$old_bin" --runs 7 --s
 python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --classic --sync 1024
 python3 -B "$testdir/shorafs-workers.py" "$bin" --mixed --workers 2,32 --senders 1,4,32 --sync 512
 ```
+
+The demand test gates member reads on disposable files with both
+receiver counts. To reproduce the stall, build the original engine
+with the dispatch gate and test-only scan limits, then run the test
+with that binary directory and `--baseline`. The `--bench` option
+alternates two builds for 16,384 verified 4 KiB reads per sample.
+It checks the source counters and rejects any native data read.
 
 For the sync matrix use an existing disposable mount with
 `--kernel-cache --no-open --workers 32 --parallel-reads` and room for

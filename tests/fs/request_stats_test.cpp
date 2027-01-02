@@ -140,6 +140,15 @@ void two_read_admissions()
     expect(result, "read_worst_hold_ns", 16);
     expect(result, "read_interrupted", 1);
     check(result.find("request_write_hint") == std::string::npos, "unexpected hints without parallel reads");
+
+    request_stats demand;
+    demand.record(request_op::read, {10, 12, 15, 15, 80, 0, 0, 0, 0, 0, 40, 4, 6});
+    const auto report = summary(demand);
+    expect(report, "read_queue_ns", 6);
+    expect(report, "read_lock_ns", 9);
+    expect(report, "read_fetch_ns", 40);
+    expect(report, "read_hold_ns", 15);
+    check(report.find("request_read_hint") == std::string::npos, "demand counted as a point hint");
 }
 
 void unwind()

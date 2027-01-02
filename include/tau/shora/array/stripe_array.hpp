@@ -354,6 +354,7 @@ struct stripe_read_stats
     std::uint64_t inflight_bytes = 0;                            // outstanding demand and speculative read buffers
     std::uint64_t scan_refills = 0, overlapping_refills = 0;     // queued pairs, those issued during another pair
     std::uint64_t fragment_windows = 0, fragment_peak_bytes = 0; // logged file windows and peak shard payload
+    std::uint64_t guarded_reads = 0;                             // logged requests that gave up on unlocked I/O
     fragment_stats fragments{};
     std::array<member_repair_stats, 10> repairs{};
     std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
@@ -1416,7 +1417,14 @@ private:
     // member I/O runs with no lock held, and a read that raced a reset or remap is redone (6.2, S1-15). With
     // `held`, the caller holds L4 (shared or exclusive) and the snapshot takes only the zone locks.
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks, bool held = false) const;
-    void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const;
+    struct read_plan;
+    void read_segment(
+        std::uint32_t index,
+        std::uint64_t start,
+        std::span<std::uint8_t> out,
+        bool held,
+        read_plan* plan = nullptr
+    ) const;
     void enable_logged_reads(std::size_t point_bytes);
     using scan_address = std::pair<std::uint64_t, std::uint64_t>; // shard LBA and generation
     void scan_budget(std::size_t extra) const;
@@ -1452,7 +1460,8 @@ private:
         std::size_t mirror_start,
         std::span<const std::uint32_t> sums,
         std::span<const std::size_t> hint = {},
-        const scan_refill* refill = nullptr
+        const scan_refill* refill = nullptr,
+        bool fill = false
     ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});

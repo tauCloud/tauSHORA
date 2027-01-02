@@ -86,6 +86,16 @@ logged_mount::logged_mount(
 {
     if (writable)
     {
+#if defined(TAU_SHORA_DISPATCH)
+        if (std::getenv("SHORAFS_TEST_LOW_MEMORY"))
+        {
+            session_.configure_scans({.bytes = 64_MiB});
+        }
+        if (std::getenv("SHORAFS_TEST_SHORT_PLAN"))
+        {
+            session_.configure_scans({.addresses = 1});
+        }
+#endif
         session_.enable_pipeline(mutex_, io::backend::threads, yield_receiver);
         if (automatic)
         {
@@ -201,7 +211,7 @@ void logged_mount::truncate(std::uint64_t ino, std::uint64_t size)
     cache_.invalidate(ino);
 }
 
-file_cache::file logged_mount::snapshot(std::uint64_t ino)
+file_cache::file logged_mount::snapshot(std::uint64_t ino, logged_session::demand* work)
 {
     const auto f = require_value(stat(ino), errc::invalid, "missing inode");
     require(!f.directory, errc::invalid, "not a regular file");
@@ -211,15 +221,20 @@ file_cache::file logged_mount::snapshot(std::uint64_t ino)
         ino,
         1,
         f.size,
-        [this, ino](auto offset, auto length) { return session_.read(ino, offset, length); },
+        [this, ino, work](auto offset, auto length) { return session_.read(ino, offset, length, work); },
         {},
         true
     };
 }
 
-byte_buffer logged_mount::read(std::uint64_t ino, std::uint64_t offset, std::size_t length)
+byte_buffer logged_mount::read(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::size_t length,
+    logged_session::demand* work
+)
 {
-    auto source = snapshot(ino);
+    auto source = snapshot(ino, work);
     if (offset >= source.size || !length)
     {
         return {};
@@ -232,7 +247,8 @@ void logged_mount::write(
     std::uint64_t offset,
     std::span<const std::uint8_t> bytes,
     bool buffered,
-    const write_log::prepared_page* prepared
+    const write_log::prepared_page* prepared,
+    logged_session::demand* work
 )
 {
     cache_.invalidate(ino);
@@ -242,7 +258,7 @@ void logged_mount::write(
         park_at_unlock(mutex_, "SHORAFS_TEST_SUBMIT");
     }
 #endif
-    session_.write(ino, offset, bytes, buffered, prepared);
+    session_.write(ino, offset, bytes, buffered, prepared, work);
 }
 
 void logged_mount::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)

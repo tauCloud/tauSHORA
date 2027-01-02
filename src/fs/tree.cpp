@@ -1,4 +1,5 @@
 #include <tau/shora/base/byte_io.hpp>
+#include "../array/read_plan.hpp"
 #include "ownership.hpp"
 #include "staging.hpp"
 
@@ -94,6 +95,7 @@ struct shora_fs::extent_tree
 
     stripe_array::pair_scan* scan = nullptr;
     write_edge* edge = nullptr;
+    stripe_array::read_plan* plan = nullptr;
 
     // Reuse within this edit can change the owner of a slot. Compare
     // the entire mapping, including checksums, proof, height and links.
@@ -350,7 +352,13 @@ struct shora_fs::extent_tree
             {
                 return std::move(edge->bytes);
             }
-            return fs.read_tree_blocks(lba, size);
+            if (!plan)
+            {
+                return fs.read_tree_blocks(lba, size);
+            }
+            auto bytes = plan->read(fs.array_, fs.volume_, lba, size);
+            fs.tree_stats_.payload_read += size;
+            return bytes;
         };
         if (run.proof == none)
         {
@@ -608,6 +616,7 @@ struct shora_fs::extent_tree
         const std::function<void(const extent&)>& callback,
         unsigned depth = 0
     ) const
+    try
     {
         if (slot == none)
         {
@@ -621,11 +630,30 @@ struct shora_fs::extent_tree
         }
         if (run.end() > first && run.offset < end)
         {
-            callback(run);
+            try
+            {
+                callback(run);
+            }
+            catch (const stripe_array::page_probe::miss&)
+            {
+                if (!plan)
+                {
+                    throw;
+                }
+            }
         }
         if (run.end() < end)
         {
             visit(run.right, first, end, callback, depth + 1);
+        }
+    }
+
+    catch (const stripe_array::page_probe::miss&)
+    {
+        // Other subtrees may expose more misses in the same batch.
+        if (!plan)
+        {
+            throw;
         }
     }
 
@@ -1629,11 +1657,24 @@ byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) cons
     return bytes;
 }
 
-byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uint64_t end, write_edge* edge) const
+byte_buffer shora_fs::read_tree(
+    const inode& item,
+    std::uint64_t first,
+    std::uint64_t end,
+    write_edge* edge,
+    stripe_array::read_plan* plan
+) const
 {
     byte_buffer out;
     extent_tree tree{*this, item.info.ino};
     tree.edge = edge;
+    stripe_array::pair_scan path{transaction_, 0};
+    if (plan)
+    {
+        path.probe = &plan->files;
+        tree.scan = &path;
+        tree.plan = plan;
+    }
     tree.visit(
         item.tree_root,
         first,

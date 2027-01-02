@@ -50,18 +50,20 @@ struct request_sample
     // Optional second admission for an unlocked read hint. The first
     // critical section ends at unlocked. The second starts at ready.
     std::uint64_t unlocked = 0, hinted = 0, again = 0;
+    // Additional demand rounds after the optional hint.
+    std::uint64_t fetch_ns = 0, requeue_ns = 0, relock_ns = 0;
     bool uring = false;
     std::uint64_t intervening = 0;
     io::path_timing path{};
 
     std::uint64_t queue_ns() const
     {
-        return head - entered + (again - hinted);
+        return head - entered + (again - hinted) + requeue_ns;
     }
 
     std::uint64_t lock_ns() const
     {
-        return locked - head + (unlocked ? ready - again : 0);
+        return locked - head + (unlocked ? ready - again : 0) + relock_ns;
     }
 
     std::uint64_t enroll_ns() const
@@ -76,7 +78,7 @@ struct request_sample
 
     std::uint64_t hold_ns() const
     {
-        return end - ready + (unlocked ? unlocked - locked : 0);
+        return end - ready + (unlocked ? unlocked - locked : 0) - fetch_ns - requeue_ns - relock_ns;
     }
 };
 
@@ -89,6 +91,7 @@ class request_stats
         std::uint64_t wait_max_ns = 0, hold_max_ns = 0;
         std::uint64_t wait_1s = 0, hold_1s = 0, total_1s = 0;
         std::uint64_t hints = 0, hint_ns = 0, hint_max_ns = 0, hint_1s = 0;
+        std::uint64_t fetch_ns = 0;
         std::uint64_t uring = 0;
         request_sample worst;
         io::path_timing path{};
@@ -109,6 +112,7 @@ class request_stats
             {
                 s.ready = s.end;
             }
+            fetch_ns += s.fetch_ns;
             if (s.unlocked)
             {
                 if (!s.hinted)
@@ -197,6 +201,11 @@ class request_stats
                 field("hint_max_ns", hint_max_ns);
                 field("hint_1s", hint_1s);
                 field("worst_hint_ns", worst.hinted - worst.unlocked);
+            }
+            if (fetch_ns)
+            {
+                field("fetch_ns", fetch_ns);
+                field("worst_fetch_ns", worst.fetch_ns);
             }
             field("worst_errno", worst.code);
             field("worst_reply", worst.reply);

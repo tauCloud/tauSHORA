@@ -879,7 +879,13 @@ private:
         byte_buffer bytes;
     };
 
-    byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end, write_edge* edge = nullptr) const;
+    byte_buffer read_tree(
+        const inode& item,
+        std::uint64_t first,
+        std::uint64_t end,
+        write_edge* edge = nullptr,
+        stripe_array::read_plan* plan = nullptr
+    ) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
     // During open, extend the base ownership check through every
     // reference above H, including those hidden by a later edit.
@@ -1138,7 +1144,12 @@ private:
     void admit_proofs(extent& run, std::size_t& used) const;
     void validate_extent(const extent& run, const stripe_zone_report& zone) const;
     byte_buffer fetch(const extent& run) const;
-    byte_buffer fetch_range(const extent& run, std::size_t first, std::size_t size) const;
+    byte_buffer fetch_range(
+        const extent& run,
+        std::size_t first,
+        std::size_t size,
+        stripe_array::read_plan* plan = nullptr
+    ) const;
     std::size_t append_limit_ = 0, append_window_ = 0;
     bool defer_band_close_ = false, align_window_ = false;
     std::uint64_t append_ino_ = 0, window_offset_ = 0;
