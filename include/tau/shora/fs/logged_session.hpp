@@ -119,6 +119,7 @@ public:
         const logged_session* owner_;
         std::uint64_t ino_ = 0, offset_ = 0, position_ = 0, lsn_ = 0;
         std::uint32_t crc_ = 0;
+        bool from_log_ = false;
         std::shared_ptr<const byte_buffer> bytes_;
 
         explicit image_read(const logged_session& owner)
@@ -137,8 +138,8 @@ public:
     };
 
     std::optional<image_read> prepare_image(std::uint64_t ino, std::uint64_t offset) const;
-    // Index still-resident images after verified installation. No extra
-    // payload storage. Zero disables the index.
+    // Index installed images in RAM and still intact in the ring.
+    // No extra payload storage. Zero disables both indexes.
     void cache_installed(std::size_t bytes);
     void drop_installed(std::uint64_t ino);
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
@@ -248,6 +249,7 @@ public:
         std::uint32_t members = 0;
         std::uint64_t referenced_pages = 0, queued_pages = 0, direct_retries = 0;
         std::uint64_t installed_hits = 0;
+        std::uint64_t installed_log_hits = 0, installed_misses = 0, installed_rejected = 0;
     };
 
     // Immutable validation counters before applying the log suffix.

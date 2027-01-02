@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Check resident log images after installation, edits and cache drop."""
+"""Check installed images and compare logged packet writes with readback."""
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
+from random import Random
 from runpy import run_path
 from struct import pack, unpack_from
+import subprocess
 import time
 
 from shorafs import require
@@ -32,8 +35,20 @@ def wait_installed(send, file):
         time.sleep(.02)
 
 
-def installed(binary):
-    with driver["volume"](binary, legs=1, size=32 << 20, large=True) as (mount, _, detach):
+def counters(send, file):
+    size = 32
+    cmd = (2 << 30) | (size << 16) | (ord("S") << 8) | 0xb7
+    reply = send(39, file[0], pack("QIIQII", 0, 0, cmd, 0, 0, size))
+    return unpack_from("4Q", reply, 16)
+
+
+def volume(binary, direct, block=512, large=False):
+    return driver["volume"](binary, legs=1, size=(4 << 30 if large else 32 << 20),
+                            large=True, dirty=large, log_block=block, direct=direct)
+
+
+def installed(binary, direct):
+    with volume(binary, direct) as (mount, _, detach):
         with mount("--drain-log") as send:
             driver["create"](send)
         trace = bytearray()
@@ -72,8 +87,8 @@ def installed(binary):
         detach()
     # Start each budget at the same stripe boundary so a single
     # batch installs all 64 pages without waiting for an age limit.
-    for slots in (4, 0):
-        with driver["volume"](binary, legs=1, size=32 << 20, large=True) as (mount, _, detach):
+    for slots, block in ((4, 512), (4, 4096), (0, 512)):
+        with volume(binary, direct, block) as (mount, _, detach):
             with mount("--drain-log") as send:
                 driver["create"](send)
             trace = bytearray()
@@ -82,15 +97,119 @@ def installed(binary):
                 for i in range(64):
                     driver["write"](send, file, i*PAGE, page(100+slots+i), flags=FLAGS)
                 wait_installed(send, file)
-                for i in range(64):
+                # Visit the four RAM survivors first. The remaining
+                # reads can now promote log bytes into the same slots.
+                for i in reversed(range(64)):
                     require(driver["read"](send, file, i*PAGE, PAGE) == page(100+slots+i), "collision")
+                require(counters(send, file) == (slots, 64-slots if slots else 0, 0, 0), "wrong live counters")
+                if slots:
+                    require(driver["read"](send, file, 0, PAGE) == page(100+slots), "promotion")
+                    large = b"".join(page(100+slots+i) for i in range(32))
+                    require(driver["read"](send, file, 0, len(large)) == large, "bad scan")
+                    require(counters(send, file) == (slots+1, 64-slots, 0, 0), "scan used log")
             stats = json.loads(trace.splitlines()[-1])
-            require(stats["log_installed_hits"] == slots, "installed index exceeded budget")
+            require(stats["log_installed_hits"] == (slots+1 if slots else 0), "installed RAM budget")
+            require(stats["log_installed_log_hits"] == (64-slots if slots else 0), "wrong log hits")
             detach()
-    print("PASS installed RAM hits, budget, collisions and range invalidation", flush=True)
+    print("PASS installed RAM and log hits, promotion, scan bypass, cache drop and invalidation", flush=True)
+
+
+def seed(mount, pages):
+    with mount("--drain-log", timeout=180) as send:
+        file = driver["create"](send)
+        for i in range(0, pages+64, 64):
+            driver["write"](send, file, i*PAGE, bytes(64*PAGE))
+
+
+def mounted(binary, pages, log_direct):
+    with volume(binary, log_direct, large=True) as (mount, member, detach):
+        seed(mount, pages)
+        path = member.parent / "mnt" / "file"
+
+        def stats():
+            return json.loads(subprocess.check_output([binary / "shorafs", "cache", "stats", path]))
+
+        def direct():
+            return open(path, "r+b", buffering=0, opener=lambda p, f: os.open(p, f | os.O_DIRECT))
+
+        order = list(range(pages))
+        Random(517).shuffle(order)
+        with mount(*OPTIONS, "--drain-log", kernel=True, shutdown_timeout=180), mmap.mmap(-1, PAGE) as data:
+            with direct() as file:
+                for i in order:
+                    data[:] = page(i)
+                    require(os.pwrite(file.fileno(), data, i*PAGE) == PAGE, "short write")
+                os.fdatasync(file.fileno())
+            until = time.monotonic() + 180
+            while stats()["log_dirty_bytes"]:
+                require(time.monotonic() < until, "installation stalled")
+                time.sleep(.1)
+            with direct() as file:
+                for i in order:
+                    require(os.preadv(file.fileno(), [data], i*PAGE) == PAGE and data[:] == page(i), f"bad page {i}")
+                require(os.preadv(file.fileno(), [data], order[-1]*PAGE) == PAGE and data[:] == page(order[-1]),
+                        "bad repeat")
+            report = stats()
+            ram, log = report["log_installed_hits"], report["log_installed_log_hits"]
+            require(ram and log and ram + log == pages + 1 and not report["log_installed_rejected"], report)
+            print(f"PASS mounted installed readback, {ram} RAM and {log} log hits", flush=True)
+        detach(timeout=180)
+
+
+def benchmark(args):
+    client = args.binary.resolve() / "shorafs_stress"
+    pages = args.mib * 256
+    print("trial build depth op iops p50_us p99_us daemon_us ram log misses rejected member_reads", flush=True)
+    builds = [("after", args.binary)]
+    if args.before:
+        builds.insert(0, ("before", args.before))
+    for trial in range(args.runs):
+        for label, binary in builds[::(-1 if trial % 2 else 1)]:
+            with volume(binary.resolve(), args.direct, large=True) as (mount, _, _):
+                seed(mount, pages)
+                for depth in (1, 32):
+                    trace = bytearray()
+                    with mount(*OPTIONS, "--drain-log", "--path-stats", trace=trace, timeout=180) as send:
+                        file = lookup(send)
+                        source, target = send.pipes
+                        cpu = driver["daemon_clock"](send.pid)
+                        for op, mode in (("write", 0), ("rewrite", 0), ("read", 2)):
+                            # Repeat after installation to time invalidation
+                            # of a populated index. Exclude the sync and wait.
+                            params = (file[0], depth, 1, pages, 0, mode, pages)
+                            start = cpu()
+                            result = subprocess.run([client, *map(str, params)], stdin=source, stdout=target,
+                                                    stderr=subprocess.PIPE, text=True, timeout=180)
+                            cost = (cpu() - start) / pages / 1000
+                            require(not result.returncode, result.stderr)
+                            row = trial+1, label, depth, op, result.stderr.strip(), round(cost, 2)
+                            if op != "read":
+                                print(*row, "-", "-", "-", "-", "-", flush=True)
+                                wait_installed(send, file)
+                    stats = json.loads(trace.splitlines()[-1])
+                    keys = ("log_installed_hits", "log_installed_log_hits", "log_installed_misses",
+                            "log_installed_rejected", "stripe_member_reads")
+                    print(*row, *(stats.get(key, "-") for key in keys), flush=True)
+                    require(not stats["log_retries"] and not stats["log_pacing_waits"], "paced writes")
+                    if label == "after":
+                        require(stats["log_installed_hits"] + stats["log_installed_log_hits"] == pages,
+                                "installed read missed the log")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    installed(parser.parse_args().binary.resolve())
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bench", action="store_true")
+    mode.add_argument("--mounted", action="store_true")
+    parser.add_argument("--before", type=Path)
+    parser.add_argument("--direct", action="store_true", help="preallocate the log file and use direct log I/O")
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--mib", type=int, choices=(32, 64, 128, 256, 512), default=64)
+    args = parser.parse_args()
+    if args.bench:
+        benchmark(args)
+    elif args.mounted:
+        mounted(args.binary.resolve(), args.mib * 256, args.direct)
+    else:
+        installed(args.binary.resolve(), args.direct)

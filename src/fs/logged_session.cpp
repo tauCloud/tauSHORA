@@ -269,6 +269,12 @@ wl::recovery_points logged_session::state::reset(bool visible_index)
     }
     bypass_pages = 0;
     std::ranges::fill(recent, clean_image{});
+    std::ranges::fill(buckets, 0U);
+    if (!ring.empty())
+    {
+        ring.resize(1);
+    }
+    cursor = 0;
     names = {};
     if (visible_index)
     {
@@ -694,6 +700,9 @@ logged_session::statistics logged_session::stats() const
     result.overlay_inodes = s.nodes.size() - 1;
     result.directory_visits = s.directory_visits;
     result.installed_hits = s.installed_hits;
+    result.installed_log_hits = s.installed_log_hits;
+    result.installed_misses = s.installed_misses;
+    result.installed_rejected = s.installed_rejected;
     result.dirty_bytes = (s.heat->size() - s.discarded_pages) * page;
     result.pinned_bytes = s.heat->pinned_pages() * page;
     result.retained_bytes = (s.heat->hot_pages() - s.discarded_hot) * page;
@@ -2706,11 +2715,7 @@ void logged_session::state::rebase(
             valid(it != pages.end() && it->second.lsn == p.lsn);
             if (!recent.empty() && it->second.length == page)
             {
-                const auto& ref = std::get<location>(it->second.data);
-                if (ref.resident())
-                {
-                    candidate(p.id) = {p.id, ref, it->second.crc};
-                }
+                remember(p.id, it->second);
             }
             pages.erase(it);
         }
@@ -4492,9 +4497,12 @@ void logged_session::state::content(
         }
         node.pages.merge(replacement);
     }
-    if (!recent.empty() && (writing || punching || shrink))
+    // A single inline replacement shadows the old key immediately,
+    // including at image_read::finish. Replace its hint at retirement
+    // without a second hash walk on the foreground write path.
+    if (!single && !recent.empty() && (writing || punching || shrink))
     {
-        invalidate(f.ino, start, stop);
+        invalidate(f.ino, start, shrink ? aligned(old.size + page - 1) : stop);
     }
     visible_bytes = visible_bytes - old.allocated + f.allocated;
     node.info = std::move(f);

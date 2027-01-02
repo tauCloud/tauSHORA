@@ -64,11 +64,15 @@ CRC32C. A failed read or checksum retries the other leg if available.
 If no copy verifies, the session fails. Recovery still checks every
 configured leg on a writable open.
 
-With automatic RAM caching, parallel 4 KiB reads can reuse resident
-images after installation. Keep at most one hint per 4 KiB of
-`--cache-bytes`, capped at the image cache size, with no extra copies.
-A stale hint never reads the retired log range. Cache drop clears the
-file's hints. See `log_installed_hits` on exit.
+With automatic RAM caching, writable mounts can reuse [installed
+pages](shorafs-parallel-reads.md#installed-pages) for parallel aligned
+4 KiB reads. Try RAM, then a verified copy still in the log ring.
+On failure read the current file normally. Larger reads keep the
+native scan path. Cache drop clears both indexes for the file.
+`shorafs cache stats FILE` and the exit report count RAM hits
+(`log_installed_hits`), log hits (`log_installed_log_hits`), absent
+keys (`log_installed_misses`) and stale or unverifiable candidates
+(`log_installed_rejected`).
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.

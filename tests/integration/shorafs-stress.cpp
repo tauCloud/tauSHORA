@@ -53,7 +53,7 @@ struct barrier_request
 struct test
 {
     const unsigned ino, depth, senders, count, sync, pages, files, rate;
-    const bool mixed;
+    const bool mixed, readback;
     std::atomic<unsigned> issued{0};
     std::mutex input, output;
     std::vector<unsigned char> received;
@@ -67,7 +67,7 @@ struct test
         unsigned threads,
         unsigned n,
         unsigned durable,
-        bool reads,
+        unsigned reads,
         unsigned span,
         unsigned inodes,
         unsigned per_second
@@ -80,7 +80,8 @@ struct test
         , pages(span)
         , files(inodes)
         , rate(per_second)
-        , mixed(reads)
+        , mixed(reads == 1)
+        , readback(reads == 2)
         , received(n)
         , start(n)
         , latency(n)
@@ -145,7 +146,17 @@ struct test
                     next += std::chrono::nanoseconds(1'000'000'000 / rate);
                 }
                 start[i] = clock_type::now();
-                send(packet);
+                if (readback)
+                {
+                    cold.header.nodeid = header.nodeid;
+                    cold.header.unique = header.unique;
+                    cold.read.offset = packet.write.offset;
+                    send(cold);
+                }
+                else
+                {
+                    send(packet);
+                }
             }
         };
         ready.arrive_and_wait();
@@ -167,7 +178,7 @@ struct test
                 check(::read(STDIN_FILENO, &reply, sizeof(reply)) == sizeof(reply) && !reply.error);
                 check(reply.unique >= first && reply.unique < first + 3ULL * count);
                 const auto id = reply.unique - first;
-                if (id < count)
+                if (id < count && !readback)
                 {
                     fuse_write_out result{};
                     check(
@@ -177,15 +188,22 @@ struct test
                     check(!received[id]);
                     received[id] = 1;
                 }
-                else if (id < 2ULL * count)
+                else if (id < 2ULL * count && !readback)
                 {
                     check(needs_sync(id - count) && reply.len == sizeof(reply) && received[id - count] == 1);
                     received[id - count] = 2;
                 }
                 else
                 {
-                    const auto pos = id - 2ULL * count;
-                    check(mixed && pos % 128 == 0 && received[pos] == 1 + needs_sync(pos));
+                    const auto pos = readback ? id : id - 2ULL * count;
+                    if (readback)
+                    {
+                        check(id < count && !received[pos]);
+                    }
+                    else
+                    {
+                        check(mixed && pos % 128 == 0 && received[pos] == 1 + needs_sync(pos));
+                    }
                     std::array<unsigned char, page> data{};
                     check(reply.len == sizeof(reply) + page);
                     for (unsigned offset = 0; offset < page;)
@@ -194,7 +212,8 @@ struct test
                         check(n > 0);
                         offset += static_cast<unsigned>(n);
                     }
-                    check(std::ranges::all_of(data, [](auto byte) { return byte == 0; }));
+                    const auto value = readback ? 1 + (pos / files * 997U % pages) % 251 : 0;
+                    check(std::ranges::all_of(data, [value](auto byte) { return byte == value; }));
                     ++received[pos];
                 }
             }
@@ -263,15 +282,15 @@ int main(int argc, char** argv)
         number(3),
         number(4),
         number(5),
-        number(6) != 0,
+        number(6),
         argc >= 8 ? number(7) : 2048,
         argc >= 9 ? number(8) : 1,
         argc == 10 ? number(9) : 0
     );
     check(
-        (!trial.rate || trial.depth == 1) && trial.files && trial.pages && trial.sync <= 2 && trial.senders
-        && trial.depth <= 32 && trial.depth >= trial.senders && trial.depth % trial.senders == 0
-        && trial.count >= trial.depth && trial.count % trial.senders == 0
+        number(6) <= 2 && (!trial.readback || !trial.sync) && (!trial.rate || trial.depth == 1) && trial.files
+        && trial.pages && trial.sync <= 2 && trial.senders && trial.depth <= 32 && trial.depth >= trial.senders
+        && trial.depth % trial.senders == 0 && trial.count >= trial.depth && trial.count % trial.senders == 0
     );
     trial.measure();
 }

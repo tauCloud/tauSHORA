@@ -170,7 +170,7 @@ void shora_fs::load_deltas(std::uint32_t start)
     next->roots.resize((high_ + 16383) / 16384);
     std::vector<bool> filled(high_ - old);
     stripe_array::pair_scan scan{transaction_, (stored_keys() + 63) / 64};
-    scan.sequential.emplace();
+    scan.sequential = stripe_array::pair_scan::last_leaf{};
     const auto stored = [&](std::uint32_t pos)
     {
         if (!(pos % 32768))

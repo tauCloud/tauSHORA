@@ -113,11 +113,11 @@ def fio(path, case, args, pid):
     if sync:
         require(sync_latency["N"] > 0, "fio did not issue syncs")
     sync_p50 = round(sync_latency["percentile"]["50.000000"] / 1000, 1) if sync else "-"
-    def p50(op):
-        return round(op["clat_ns"]["percentile"]["50.000000"] / 1000, 1) if op["total_ios"] else "-"
+    def latency(op, percentile):
+        return round(op["clat_ns"]["percentile"][f"{percentile:.6f}"] / 1000, 1) if op["total_ios"] else "-"
 
     total = read["total_ios"] + write["total_ios"]
-    return (round(read["iops"] + write["iops"]), p50(read), p50(write), sync_p50,
+    return (round(read["iops"] + write["iops"]), latency(read, 50), latency(read, 99), latency(write, 50), sync_p50,
             f"{sync_latency['N']}/{write['total_ios']}", round(user/total/1000, 2),
             round(elapsed/total/1000, 2), round(elapsed / (row["job_runtime"] * 10000), 1))
 
@@ -146,8 +146,9 @@ def run(args):
             with mount("--kernel-cache", *MODES["parallel"], "--workers", "4", "--drain-log",
                        *transport, kernel=True, shutdown_timeout=180):
                 handles(path)
-        print("run workers mode case iops read_p50_us write_p50_us sync_p50_us syncs/writes daemon_user_us daemon_cpu_us core_pct "
-              "open_close_us pacing_waits retries installed_hits ring_reads/total ring_writes/total",
+        print("run workers mode case iops read_p50_us read_p99_us write_p50_us sync_p50_us syncs/writes daemon_user_us "
+              "daemon_cpu_us core_pct open_close_us pacing_waits retries installed_hits log_hits misses rejected "
+              "ring_reads/total ring_writes/total",
               flush=True)
         order = [(w, mode, case) for w in workers for case in cases for mode in modes]
         for i in range(args.runs):
@@ -168,7 +169,8 @@ def run(args):
                         if args.uring else "-" for op in ("read", "write")]
                 print(i + 1, w, mode, case[0], *result, round(cost, 2),
                       report["log_pacing_waits"], report["log_retries"], report.get("log_installed_hits", "-"),
-                      *ring, flush=True)
+                      report.get("log_installed_log_hits", "-"), report.get("log_installed_misses", "-"),
+                      report.get("log_installed_rejected", "-"), *ring, flush=True)
 
 
 if __name__ == "__main__":

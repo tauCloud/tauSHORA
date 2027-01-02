@@ -118,6 +118,67 @@ shard and expected CRC. The file proof still has to pass. A stale or
 failed fill can leave a guarded demand miss. The log commit, checkpoint
 verification and recovery rules are unchanged.
 
+## Installed pages
+
+On a writable log mount with automatic caching, retiring the current
+inline page records its inode, offset, absolute log position and CRC32C.
+For a whole aligned 4 KiB request try the dirty overlay first, then the
+installed RAM image, then the log device. A log hit promotes the page
+into the existing image cache. Use request size as the scan test. A
+larger read can merge native shards instead of issuing one log read
+per page. A stream of separate 4 KiB requests still takes the point path.
+
+Let E be the exclusive end reserved by append and P the first image
+byte. Require `4096 <= E - P <= segments * segment_bytes` under the
+guard, before and after fetching. E includes segment headers, PAD,
+staged writes, a publishing group and any appends behind it on either
+leg. Read aligned sectors outside the guard, verify the page CRC and
+try the other leg on error. Recheck the key, position, CRC, linked inode
+and EOF. A new inline page immediately shadows the old hint, including
+for a fetch already in progress. Replace the hint at retirement. Direct
+writes, punch and shrink erase covered keys. Inode numbers are never
+reused. A failed check returns to the ordinary read of the current file.
+No hint holds back reuse, changes the floor or survives a session reset.
+
+On x86-64 allow one 48-byte RAM hint per 4 KiB of `--cache-bytes`,
+capped at the image limit. The FIFO index has one slot per 4 KiB of ring,
+rounded up to a power of two and capped at 1,048,576 slots. A slot
+costs 32 bytes plus 4 bytes for the hash table, at most 36 MiB
+plus a 32-byte sentinel. `--cache-bytes 0` or `--manual-only` disables both.
+
+Five alternating dispatch pairs against 3517b932 used 32 workers,
+RAID10 file members and one buffered 4 GiB log file with 512-byte
+sectors. Write 16,384 distinct 4 KiB pages in a fixed permutation,
+rewrite them and read them in the same order. Sync and wait for
+installation between passes, outside the timings. Medians on a shared
+host include pipe overhead and can hit the host page cache.
+
+| Pass | Depth | Old IOPS | New IOPS | Old p99 µs | New p99 µs |
+|---|---:|---:|---:|---:|---:|
+| Write | 1 | 16,780 | 21,068 | 79 | 66 |
+| Write | 32 | 19,628 | 21,606 | 4,567 | 4,059 |
+| Rewrite | 1 | 21,196 | 21,218 | 60 | 77 |
+| Rewrite | 32 | 19,631 | 22,908 | 6,742 | 3,856 |
+| Read | 1 | 31,414 | 50,512 | 171 | 69 |
+| Read | 32 | 32,231 | 50,479 | 4,663 | 4,874 |
+
+All 163,840 readbacks hit the log. Median member reads fell from
+1,024 to zero at each depth. Depth-one rewrites varied from 17,322
+to 25,956/s before and 20,479 to 24,292/s after. Device latency and
+mounted throughput need separate measurement.
+
+Use the same C++ client for both dispatch binaries. The mounted check
+uses disposable file members, waits for zero dirty bytes and compares
+each page through direct I/O.
+
+```sh
+probe=tests/integration/shorafs-installed.py
+python3 -B "$probe" "$bin"
+python3 -B "$probe" "$bin" --direct
+python3 -B "$probe" "$bin" --bench --before "$old_bin" --mib 64 --runs 5
+python3 -B "$probe" "$bin" --mounted --mib 64
+```
+
 ## Fragmented scans
 
 On writable logged RAID10 with parallel reads, track two streams by

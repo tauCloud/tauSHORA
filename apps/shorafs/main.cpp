@@ -804,6 +804,8 @@ int client(int argc, char** argv)
     fs_tier_stats snapshot;
     int rc = tier ? ::ioctl(fd, fs_tier_ioctl, &snapshot) : ::ioctl(fd, fs_ioctl, &msg);
     int code = errno;
+    fs_image_stats images;
+    const bool have_images = rc == 0 && !tier && msg.log.capacity && ::ioctl(fd, fs_image_ioctl, &images) == 0;
     ::close(fd);
     if (rc < 0)
     {
@@ -834,6 +836,10 @@ int client(int argc, char** argv)
               << R"(,"reclaimed":)" << msg.reclaimed << R"(,"used":)" << msg.used << R"(,"kept_history":)"
               << msg.kept_history << R"(,"reclaimable_history":)" << msg.reclaimable_history;
     cli::report_log(std::cout, msg.log);
+    if (have_images)
+    {
+        cli::report_images(std::cout, images);
+    }
     std::cout << "}\n";
     return 0;
 }
@@ -1066,6 +1072,19 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
             req,
             [&](mount_state& state)
             {
+                if constexpr (State::logged)
+                {
+                    if (cmd == fs_image_ioctl && !(flags & FUSE_IOCTL_UNRESTRICTED))
+                    {
+                        const auto file = state.fs.stat(ino);
+                        if (size || out != sizeof(fs_image_stats) || !file || file->directory)
+                        {
+                            return fuse_reply_err(req, EINVAL);
+                        }
+                        const auto images = state.fs.image_stats();
+                        return fuse_reply_ioctl(req, 0, &images, sizeof(images));
+                    }
+                }
                 if ((flags & FUSE_IOCTL_UNRESTRICTED) || (cmd != fs_ioctl && cmd != fs_tier_ioctl))
                 {
                     return fuse_reply_err(req, ENOTTY);

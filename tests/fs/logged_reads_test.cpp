@@ -97,6 +97,360 @@ struct fixture
     }
 };
 
+// The sparse device serializes its media and pending writes. Opt into
+// concurrent reads for these logs only. Inject damage after the read so
+// the installer and subsequent integrity checks still see honest media.
+struct test_leg final : storage_device
+{
+    std::shared_ptr<storage_device> device;
+    bool fail = false, corrupt = false;
+    std::function<void()> fetched{};
+
+    explicit test_leg(std::shared_ptr<storage_device> source)
+        : device(std::move(source))
+    {
+    }
+
+    const std::string& identity() const override
+    {
+        return device->identity();
+    }
+
+    std::uint64_t size() const override
+    {
+        return device->size();
+    }
+
+    std::uint32_t physical_block_size() const override
+    {
+        return device->physical_block_size();
+    }
+
+    bool concurrent_reads() const override
+    {
+        return true;
+    }
+
+    void write(std::uint64_t at, std::span<const std::uint8_t> bytes) override
+    {
+        device->write(at, bytes);
+    }
+
+    void write_fua(std::uint64_t at, std::span<const std::uint8_t> bytes) override
+    {
+        device->write_fua(at, bytes);
+    }
+
+    void flush() override
+    {
+        device->flush();
+    }
+
+    byte_buffer read(std::uint64_t at, std::size_t size) const override
+    {
+        require(!fail, errc::io, "failed test leg");
+        auto bytes = device->read(at, size);
+        if (corrupt)
+        {
+            bytes.at(page / 2) ^= 1;
+        }
+        if (fetched)
+        {
+            fetched();
+        }
+        return bytes;
+    }
+};
+
+struct ring_fixture : fixture
+{
+    std::shared_ptr<test_leg> first = std::make_shared<test_leg>(logs[0]);
+    std::shared_ptr<test_leg> second = std::make_shared<test_leg>(logs[1]);
+
+    ring_fixture()
+        : fixture(1_MiB)
+    {
+        logs = {first, second};
+    }
+
+    void install(session& fs) const
+    {
+        while (fs.stats().visible != fs.stats().applied)
+        {
+            const auto step = fs.drain_step(64, true);
+            check(step.edits || step.remap || step.fold, "stalled image installation");
+        }
+    }
+
+    void seed(session& fs) const
+    {
+        fs.cache_installed(page);
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            fs.write(ino, i * page, byte_buffer(page, i + 1));
+        }
+        install(fs);
+    }
+};
+
+void installed_log_reads()
+{
+    ring_fixture disk;
+    auto fs = disk.open();
+    const auto ino = disk.ino;
+    disk.seed(fs);
+    const auto read = [&](unsigned i, bool ram, bool success)
+    {
+        auto image = fs.prepare_image(ino, i * page);
+        check(image && image->resident() == ram, "wrong installed source");
+        image->fetch();
+        const auto got = image->finish();
+        check(success ? got && *got == byte_buffer(page, i + 1) : !got, "bad installed image");
+    };
+    disk.first->fail = true;
+    read(1, false, true);
+    disk.second->fail = true;
+    read(1, true, true);
+    read(2, false, false);
+    disk.first->fail = disk.second->fail = false;
+    disk.first->corrupt = true;
+    read(3, false, true);
+    disk.second->corrupt = true;
+    read(4, false, false);
+    disk.first->corrupt = disk.second->corrupt = false;
+    const auto stats = fs.stats();
+    check(
+        stats.installed_log_hits == 2 && stats.installed_hits == 1 && stats.installed_rejected == 2,
+        "bad installed counters"
+    );
+    check(fs.read(ino, 4 * page, page) == byte_buffer(page, 5), "lost authoritative fallback");
+    const auto invalidate = [&](unsigned i, auto edit)
+    {
+        auto held = fs.prepare_image(ino, i * page);
+        check(held && !held->resident(), "missing cold installed page");
+        held->fetch();
+        edit();
+        check(!held->finish(), "accepted stale installed ticket");
+    };
+    invalidate(5, [&] { fs.write(ino, 5 * page, byte_buffer(page, 90)); });
+    invalidate(6, [&] { fs.write(ino, 6 * page + 7, byte_buffer{71}); });
+    invalidate(7, [&] { fs.punch_hole(ino, 7 * page, page); });
+    check(!fs.prepare_image(ino, 7 * page) && fs.read(ino, 7 * page, page) == byte_buffer(page), "installed hole");
+    invalidate(19, [&] { fs.write(ino, 16 * page, byte_buffer(128_KiB, 99)); });
+    check(
+        !fs.prepare_image(ino, 19 * page) && fs.read(ino, 19 * page, page) == byte_buffer(page, 99),
+        "direct replacement"
+    );
+    invalidate(
+        60,
+        [&]
+        {
+            fs.truncate(ino, 59 * page + 23);
+            fs.truncate(ino, 64 * page);
+        }
+    );
+    check(!fs.prepare_image(ino, 60 * page) && fs.read(ino, 60 * page, page) == byte_buffer(page), "truncate regrowth");
+    invalidate(8, [&] { fs.drain(); });
+    check(!fs.prepare_image(ino, 8 * page), "index survived reset");
+    disk.seed(fs);
+    invalidate(9, [&] { fs.drop_installed(ino); });
+    check(!fs.prepare_image(ino, 9 * page), "index survived drop");
+    disk.seed(fs);
+    invalidate(10, [&] { fs.unlink("large", shora_fs::root, true); });
+    check(!fs.prepare_image(ino, 10 * page) && fs.read(ino, 10 * page, page) == byte_buffer(page, 11), "open orphan");
+}
+
+// A 4 MiB log has four 255-page segments. Each holds a header,
+// 225 single-page frames and a short PAD. Keep page zero installed
+// and untouched while appending through the last frame of segment 3.
+void installed_lap()
+{
+    ring_fixture disk;
+    std::mutex mutex;
+    auto fs = disk.open();
+    fs.enable_pipeline(mutex);
+    std::unique_lock guard(mutex);
+    disk.seed(fs);
+    const auto ino = disk.ino;
+    const auto append = [&] { fs.write(ino, 128 * page, byte_buffer(page, 29)); };
+    for (unsigned i = 64; i < 900; ++i)
+    {
+        append();
+        if (i % 64 == 63)
+        {
+            disk.install(fs);
+        }
+    }
+    disk.install(fs);
+    check(fs.stats().visible == 900 && fs.stats().ring_bytes == 1020 * page, "wrong lap geometry");
+    auto old = fs.prepare_image(ino, 0);
+    check(old && !old->resident(), "missing last legal read");
+    std::promise<void> arrived;
+    std::promise<void> resume;
+    auto proceed = resume.get_future();
+    disk.first->fetched = [&]
+    {
+        arrived.set_value();
+        proceed.wait_for(10s);
+    };
+    guard.unlock();
+    auto fetch = std::async(std::launch::async, [&] { old->fetch(); });
+    check(arrived.get_future().wait_for(10s) == std::future_status::ready, "no log read");
+    guard.lock();
+    // Only reserved. The CRC and even the old bytes on both legs
+    // are still correct. Committed end alone would accept this read.
+    append();
+    resume.set_value();
+    fetch.get();
+    disk.first->fetched = {};
+    check(fs.stats().committed == 900 && !old->finish() && !fs.prepare_image(ino, 0), "read survived reserved lap");
+    check(fs.stats().installed_rejected == 2 && fs.read(ino, 0, page) == byte_buffer(page, 1), "lap fallback");
+
+    // The adjacent page is still usable. Hold the first leg of the
+    // next group while a new append behind it reserves that page.
+    auto adjacent = fs.prepare_image(ino, page);
+    check(adjacent && !adjacent->resident(), "expired adjacent image early");
+    adjacent->fetch();
+    std::promise<void> barrier;
+    std::promise<void> release;
+    auto ready = release.get_future();
+    std::atomic<bool> once{true};
+    auto& leg = static_cast<v9_device&>(*disk.first->device);
+    leg.before_barrier = [&]
+    {
+        if (once.exchange(false))
+        {
+            barrier.set_value();
+            ready.wait_for(10s);
+        }
+    };
+    guard.unlock();
+    auto commit = std::async(
+        std::launch::async,
+        [&]
+        {
+            const std::scoped_lock hold(mutex);
+            fs.sync(true);
+        }
+    );
+    check(barrier.get_future().wait_for(10s) == std::future_status::ready, "no in-flight group");
+    {
+        const std::scoped_lock hold(mutex);
+        append();
+        check(!adjacent->finish() && !fs.prepare_image(ino, page), "missed append behind publication");
+    }
+    release.set_value();
+    commit.get();
+    guard.lock();
+    leg.before_barrier = {};
+    fs.sync();
+    check(fs.read(ino, page, page) == byte_buffer(page, 2), "wrong bytes after lap");
+}
+
+// The index has 1024 slots for this ring. Let it reuse live slots for
+// almost three rounds, with rewrites of the previous turn in between.
+// Every page still in the ring must stay linked.
+void installed_reuse()
+{
+    ring_fixture disk;
+    auto fs = disk.open();
+    fs.cache_installed(page);
+    const auto ino = disk.ino;
+    std::vector<unsigned> latest;
+    unsigned writes = 0;
+    const auto content = [](unsigned i) { return byte_buffer(page, 1 + i % 251); };
+    const auto write = [&](unsigned i)
+    {
+        fs.write(ino, i * page, content(i));
+        latest.resize(std::max<std::size_t>(latest.size(), i + 1));
+        latest[i] = ++writes;
+    };
+    for (unsigned turn = 1; turn <= 48; ++turn)
+    {
+        const auto first = static_cast<unsigned>(latest.size());
+        for (unsigned i = 0; i < 48; ++i)
+        {
+            write(first + i);
+            if (first && i % 3 == 0)
+            {
+                write(first - 48 + i);
+            }
+        }
+        disk.install(fs);
+        if (turn % 8)
+        {
+            continue;
+        }
+        unsigned found = 0;
+        for (unsigned i = 0; i < latest.size(); ++i)
+        {
+            auto image = fs.prepare_image(ino, i * page);
+            if (image)
+            {
+                image->fetch();
+                const auto bytes = image->finish();
+                check(bytes && *bytes == content(i), "wrong page from a reused slot");
+                ++found;
+            }
+            check(image || writes - latest[i] >= 800, "lost a recent page in the index");
+        }
+        check(found <= 1024, "more images than slots");
+    }
+}
+
+void installed_model()
+{
+    ring_fixture disk;
+    auto fs = disk.open();
+    fs.cache_installed(8 * page);
+    std::mt19937 rng(517); // NOLINT(bugprone-random-generator-seed) Reproducible page trace.
+    const auto ino = disk.ino;
+    auto model = payload(0, 1_MiB);
+    const auto compare = [&](std::size_t at)
+    {
+        auto ticket = fs.prepare_image(ino, at);
+        std::shared_ptr<const byte_buffer> data;
+        if (ticket)
+        {
+            ticket->fetch();
+            data = ticket->finish();
+        }
+        const auto expected = std::span(model).subspan(at, page);
+        check(
+            data ? std::ranges::equal(*data, expected) : std::ranges::equal(fs.read(ino, at, page), expected),
+            "installed image disagrees with model"
+        );
+    };
+    for (unsigned turn = 0; turn < 48; ++turn)
+    {
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            const auto at = (rng() % 256) * page;
+            const byte_buffer bytes(page, 1 + rng() % 255);
+            fs.write(ino, at, bytes);
+            std::ranges::copy(bytes, model.begin() + static_cast<std::ptrdiff_t>(at));
+            compare(rng() % 256 * page);
+        }
+        if (turn % 4 == 2)
+        {
+            const auto end = rng() % model.size();
+            fs.truncate(ino, end);
+            fs.truncate(ino, model.size());
+            std::ranges::fill(std::span(model).subspan(end), 0);
+        }
+        disk.install(fs);
+        for (unsigned i = 0; i < 96; ++i)
+        {
+            compare(rng() % 256 * page);
+        }
+    }
+    check(
+        fs.stats().installed_log_hits > 1000 && fs.stats().installed_hits && fs.stats().installed_misses,
+        "model did not exercise installed hits and misses"
+    );
+    check(fs.read(ino, 0, model.size()) == model, "installed scan disagrees with model");
+}
+
 // Replay the same sixteen outstanding requests as the ordinary guard.
 // Choose among the oldest four each time the guard becomes available.
 void scan(fixture& disk)
@@ -1301,6 +1655,10 @@ void logged_read_tests()
 {
     if (!per_request_durability)
     {
+        installed_log_reads();
+        installed_lap();
+        installed_reuse();
+        installed_model();
         fragmented_scan();
         intervals();
         overlays();

@@ -154,9 +154,26 @@ struct logged_session::state
     };
 
     std::vector<clean_image> recent;
-    std::uint64_t installed_hits = 0;
+
+    // Fixed chains and FIFO replacement. An entry never owns or
+    // reserves its log range. Zero is the end of a chain.
+    struct ring_image
+    {
+        dirty_set::key id{};
+        std::uint64_t position = 0;
+        std::uint32_t crc = 0, next = 0;
+    };
+
+    std::vector<ring_image> ring;
+    std::vector<std::uint32_t> buckets;
+    std::uint32_t cursor = 0;
+    std::uint64_t installed_hits = 0, installed_log_hits = 0, installed_misses = 0, installed_rejected = 0;
+    std::uint32_t& link(dirty_set::key id);
+    void remove_image(dirty_set::key id);
+    void remember(dirty_set::key id, const dirty& value);
+    bool intact(std::uint64_t position) const;
     clean_image& candidate(dirty_set::key id);
-    const clean_image* installed(dirty_set::key id);
+    bool eligible(dirty_set::key id) const;
     void invalidate(std::uint64_t ino, std::uint64_t start, std::uint64_t stop);
 
     void prepare_images(std::size_t count) const;

@@ -14,6 +14,7 @@
 namespace tau::shora::cli
 {
 void report_log(std::ostream& out, const fs_log_stats& stats);
+void report_images(std::ostream& out, const fs_image_stats& stats);
 
 #if defined(TAU_SHORA_DISPATCH)
 void trace_wait(const char* event);
@@ -271,6 +272,7 @@ public:
 
     void finish(bool drain);
     fs_log_stats log_stats() const;
+    fs_image_stats image_stats() const;
     void report(std::ostream& out) const;
 };
 

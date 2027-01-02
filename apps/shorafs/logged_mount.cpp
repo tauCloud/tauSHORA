@@ -467,11 +467,23 @@ void report_log(std::ostream& out, const fs_log_stats& s)
     }
 }
 
+fs_image_stats logged_mount::image_stats() const
+{
+    const auto s = session_.stats();
+    return {s.installed_hits, s.installed_log_hits, s.installed_misses, s.installed_rejected};
+}
+
+void report_images(std::ostream& out, const fs_image_stats& stats)
+{
+    out << R"(,"log_installed_hits":)" << stats.ram << R"(,"log_installed_log_hits":)" << stats.log
+        << R"(,"log_installed_misses":)" << stats.misses << R"(,"log_installed_rejected":)" << stats.rejected;
+}
+
 void logged_mount::report(std::ostream& out) const
 {
     out << R"(,"syncs":)" << counters_.syncs << R"(,"barrier_ns":)" << counters_.barrier_ns;
     report_log(out, log_stats());
-    out << R"(,"log_installed_hits":)" << session_.stats().installed_hits;
+    report_images(out, image_stats());
 #if defined(TAU_SHORA_DISPATCH)
     const auto work = session_.stats();
     out << R"(,"log_selection_scans":)" << work.selection_scans << R"(,"log_selection_records":)"

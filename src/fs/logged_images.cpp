@@ -4,7 +4,21 @@ namespace tau::shora
 {
 void logged_session::cache_installed(std::size_t bytes)
 {
-    state_->recent.assign(std::min(bytes / page, state_->image_limit), {});
+    auto& s = *state_;
+    const auto ram = std::min(bytes / page, s.image_limit);
+    const auto pages = std::min<std::uint64_t>(s.config.segments * s.config.segment_bytes / page, 1U << 20);
+    const auto count = ram && s.writer ? std::bit_ceil(pages) : 0;
+    std::vector<state::ring_image> ring;
+    std::vector<std::uint32_t> buckets(count);
+    if (count)
+    {
+        ring.reserve(count + 1);
+        ring.emplace_back();
+    }
+    s.recent.assign(ram, {});
+    s.ring.swap(ring);
+    s.buckets.swap(buckets);
+    s.cursor = 0;
 }
 
 void logged_session::drop_installed(std::uint64_t ino)
@@ -17,44 +31,121 @@ auto logged_session::state::candidate(dirty_set::key id) -> clean_image&
     return recent[(id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page) % recent.size()];
 }
 
+// As in the dirty set, mix both halves of the offset. The caller
+// serializes all changes including retirement. No allocation on insert.
+std::uint32_t& logged_session::state::link(dirty_set::key id)
+{
+    const auto mixed = (id.ino * 0x9e3779b97f4a7c15ULL + id.offset / page) * 0xbf58476d1ce4e5b9ULL;
+    auto* at = &buckets[(mixed ^ (mixed >> 32)) & (buckets.size() - 1)];
+    while (*at && ring[*at].id != id)
+    {
+        at = &ring[*at].next;
+    }
+    return *at;
+}
+
+void logged_session::state::remove_image(dirty_set::key id)
+{
+    auto& at = link(id);
+    if (at)
+    {
+        auto& old = ring[at];
+        at = old.next;
+        old = {};
+    }
+}
+
+void logged_session::state::remember(dirty_set::key id, const dirty& value)
+{
+    const auto& ref = std::get<location>(value.data);
+    auto& ram = candidate(id);
+    if (ref.resident())
+    {
+        ram = {id, ref, value.crc};
+    }
+    else if (ram.id == id)
+    {
+        ram = {};
+    }
+    // Only the surviving LSN of this key can reach this point.
+    cursor = cursor == buckets.size() ? 1 : cursor + 1;
+    if (cursor == ring.size())
+    {
+        ring.emplace_back();
+    }
+    else if (ring[cursor].id.ino)
+    {
+        remove_image(ring[cursor].id);
+    }
+    auto& at = link(id);
+    ring[cursor] = {id, ref.position, value.crc};
+    if (at)
+    {
+        // Splice out the version shadowed by the inline write.
+        ring[cursor].next = ring[at].next;
+        ring[at] = {};
+    }
+    at = cursor;
+}
+
 void logged_session::state::invalidate(std::uint64_t ino, std::uint64_t start, std::uint64_t stop)
 {
+    if (!cursor)
+    {
+        return;
+    }
     // A sparse punch or truncate can span the entire address space.
-    if (stop == UINT64_MAX || (stop - start) / page >= recent.size())
+    const auto covers = [&](dirty_set::key id) { return id.ino == ino && id.offset >= start && id.offset < stop; };
+    if (stop == UINT64_MAX || (stop - start) / page >= ring.size())
     {
         for (auto& entry : recent)
         {
-            if (entry.id.ino == ino && entry.id.offset >= start && entry.id.offset < stop)
+            if (covers(entry.id))
             {
                 entry = {};
+            }
+        }
+        for (const auto& entry : ring)
+        {
+            if (covers(entry.id))
+            {
+                remove_image(entry.id);
             }
         }
         return;
     }
     for (auto offset = start; offset < stop; offset += page)
     {
-        auto& entry = candidate({ino, offset});
-        if (entry.id == dirty_set::key{ino, offset})
+        const dirty_set::key id{ino, offset};
+        auto& entry = candidate(id);
+        if (entry.id == id)
         {
             entry = {};
         }
+        remove_image(id);
     }
 }
 
-auto logged_session::state::installed(dirty_set::key id) -> const clean_image*
+bool logged_session::state::eligible(dirty_set::key id) const
 {
-    if (recent.empty() || id.offset % page)
-    {
-        return nullptr;
-    }
-    const auto& entry = candidate(id);
-    if (entry.id != id || !entry.ref.resident())
-    {
-        return nullptr;
-    }
-    // Inode numbers are never reused. Unlink can leave a live handle.
+    // Inode numbers are never reused. Unlink and rename over a
+    // victim invalidate all its entries at once, even if its last
+    // handle keeps the orphan visible. No ring walk under the guard.
     const auto* f = visible(id.ino);
-    return f && id.offset < f->size && f->size - id.offset >= page ? &entry : nullptr;
+    return f && f->parent != shora_fs::unlinked && id.offset < f->size && f->size - id.offset >= page;
+}
+
+// Reservations on both legs include the next segment header and PAD.
+// An append can stage bytes or publish with the guard dropped. Its
+// entire range is already charged before the first such write.
+bool logged_session::state::intact(std::uint64_t position) const
+{
+    if (!writer)
+    {
+        return false;
+    }
+    const auto end = writer->reserved_end();
+    return position <= end && end - position >= page && end - position <= config.segments * config.segment_bytes;
 }
 
 // Reserve before admission. The current group can exceed the target
@@ -161,14 +252,37 @@ auto logged_session::prepare_image(std::uint64_t ino, std::uint64_t offset) cons
     read.offset_ = offset;
     if (!value)
     {
-        if (const auto* entry = s.installed({ino, offset}))
+        const dirty_set::key id{ino, offset};
+        if (s.buckets.empty() || offset % page || !s.eligible(id))
         {
-            read.crc_ = entry->crc;
-            read.position_ = entry->ref.position;
-            read.bytes_ = entry->ref.current()->bytes;
-            return read;
+            return {};
         }
-        return {};
+        const auto& ram = s.candidate(id);
+        if (ram.id == id && ram.ref.resident())
+        {
+            read.crc_ = ram.crc;
+            read.position_ = ram.ref.position;
+            read.bytes_ = ram.ref.current()->bytes;
+        }
+        else if (const auto at = s.link(id))
+        {
+            read.position_ = s.ring[at].position;
+            read.crc_ = s.ring[at].crc;
+            read.from_log_ = true;
+        }
+        else
+        {
+            ++s.installed_misses;
+            return {};
+        }
+        if (!s.intact(read.position_)
+            || (read.from_log_
+                && std::ranges::any_of(s.logs, [](const auto& leg) { return leg && !leg->concurrent_reads(); })))
+        {
+            ++s.installed_rejected;
+            return {};
+        }
+        return read;
     }
     const auto& ref = std::get<state::location>(value->data);
     read.lsn_ = value->lsn;
@@ -196,10 +310,6 @@ void logged_session::image_read::fetch()
         {
             bytes_.reset();
         }
-        return;
-    }
-    if (!lsn_)
-    {
         return;
     }
     // Binding and log handles are immutable for the life of a session.
@@ -235,15 +345,33 @@ std::shared_ptr<const byte_buffer> logged_session::image_read::finish() const
     auto& s = *owner_->state_;
     if (!lsn_)
     {
-        // A clean hint never authorizes a log read. A stale slot or
-        // failed CRC falls back to the current authoritative mapping.
-        const auto* entry = s.installed({ino_, offset_});
-        if (!bytes_ || !entry || entry->ref.position != position_)
+        // A verified read can race a lap, an edit or cache drop.
+        // No failure of this optional source fences the writer.
+        const dirty_set::key id{ino_, offset_};
+        const auto at = s.buckets.empty() ? 0 : s.link(id);
+        if (!bytes_ || !at || s.ring[at].position != position_ || s.ring[at].crc != crc_ || !s.intact(position_)
+            || !s.eligible(id) || s.inline_page(ino_, offset_))
         {
+            ++s.installed_rejected;
             return {};
         }
-        s.images.splice(s.images.begin(), s.images, entry->ref.current());
-        ++s.installed_hits;
+        auto& ram = s.candidate(id);
+        if (ram.id != id || ram.ref.position != position_ || !ram.ref.resident())
+        {
+            s.prepare_images(1);
+            auto slot = std::prev(s.images.end());
+            *slot = {position_, bytes_};
+            ram = {id, {position_, slot}, crc_};
+        }
+        s.images.splice(s.images.begin(), s.images, ram.ref.current());
+        if (from_log_)
+        {
+            ++s.installed_log_hits;
+        }
+        else
+        {
+            ++s.installed_hits;
+        }
         return bytes_;
     }
     const auto* value = s.inline_page(ino_, offset_);

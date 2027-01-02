@@ -54,6 +54,15 @@ struct fs_tier_stats
 static_assert(sizeof(fs_tier_stats) == 72);
 inline constexpr unsigned fs_tier_ioctl = _IOR('S', 0xb5, fs_tier_stats);
 
+// Optional on logged mounts. Keep the v3 cache controls unchanged.
+struct fs_image_stats
+{
+    std::uint64_t ram = 0, log = 0, misses = 0, rejected = 0;
+};
+
+static_assert(sizeof(fs_image_stats) == 32);
+inline constexpr unsigned fs_image_ioctl = _IOR('S', 0xb7, fs_image_stats);
+
 // Restricted ioctl on the mount root. Input data is the absolute path
 // within the volume. Output is raw bytes for read or newline-delimited
 // JSON. Fetch the remainder of a report with next and its returned token.

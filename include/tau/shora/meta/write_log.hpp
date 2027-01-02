@@ -172,6 +172,13 @@ public:
         return head_;
     }
 
+    // First byte not reserved by append, including any PAD and segment
+    // header. Like durable(), read under the caller's append guard.
+    std::uint64_t reserved_end() const
+    {
+        return visible_.end;
+    }
+
     // One caller-defined group. Admission copies the items and reserves all
     // ring bytes. A clean refusal leaves earlier appends committable.
     anchor append(operation type, std::span<const item> items);
