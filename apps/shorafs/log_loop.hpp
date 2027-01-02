@@ -1,6 +1,14 @@
 #pragma once
 
+#include <mutex>
+
 struct fuse_session;
+struct fuse_req;
+
+namespace tau::shora::write_log
+{
+struct prepared_page;
+} // namespace tau::shora::write_log
 
 namespace tau::shora::cli
 {
@@ -16,5 +24,16 @@ inline void yield_receiver()
     }
 }
 
-int log_loop(fuse_session* session, unsigned workers);
+// Valid only during synchronous dispatch of one eligible packet. A
+// successful callback can lend its guard and reply to the same thread.
+struct write_batch
+{
+    const write_log::prepared_page* image = nullptr;
+    std::unique_lock<std::mutex> guard;
+    fuse_req* reply = nullptr;
+};
+
+inline thread_local write_batch* combining = nullptr;
+
+int log_loop(fuse_session* session, unsigned workers, unsigned limit);
 } // namespace tau::shora::cli

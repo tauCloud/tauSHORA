@@ -21,9 +21,12 @@ PAGES = 2048
 FLAGS = os.O_RDWR | os.O_DIRECT
 
 
-def checks(binary):
+def checks(binary, receivers):
     """Force a known backlog. Count individual durable publications on one leg."""
     workers = ["--kernel-cache", "--workers", "32"]
+    if receivers:
+        workers.extend(["--log-receivers", str(receivers)])
+    packets = bool(receivers)
     with driver["volume"](binary, legs=1) as (mount, member, _):
         with mount("--drain-log") as send:
             file = driver["create"](send)
@@ -34,11 +37,11 @@ def checks(binary):
                                   input=b"", capture_output=True, timeout=10)
         require(conflict.returncode and b"--parallel-direct-writes needs" in conflict.stderr,
                 "accepted parallel mode without OPEN")
-        with mount(*workers) as send:
+        with mount(*workers, packets=packets) as send:
             ino = unpack_from("Q", send(1, 1, b"file\0"))[0]
             flags = unpack_from("I", send(14, ino, pack("II", FLAGS, 0)), 8)[0]
             require(flags & 67 == 2, "changed default cached OPEN")
-        with mount(*workers, "--parallel-direct-writes") as send:
+        with mount(*workers, "--parallel-direct-writes", packets=packets) as send:
             require(send.background == (64, 48), send.background)
             ino = unpack_from("Q", send(1, 1, b"file\0"))[0]
 
@@ -68,7 +71,7 @@ def checks(binary):
         parent.settimeout(15)
         expected = bytes(range(1, 18)) + bytes(PAGE - 17)
         with parent, child, driver["trace_leg"](member) as trace, mount(
-                *workers, crash=True, trace=trace, barrier=(link, child)) as send:
+                *workers, packets=packets, crash=True, trace=trace, barrier=(link, child)) as send:
             file = driver["opened"](send, flags=FLAGS)
             ino, fh = file
 
@@ -83,7 +86,7 @@ def checks(binary):
             for n in range(1, 17):
                 pending[driver["write"](send, file, n, expected[n:n+1], flags=FLAGS, wait=False)] = 24
                 pending[barrier()] = 16
-            # No kernel inode lock on pipes. Even with the first body
+            # No kernel inode lock here. Even with the first body
             # held all later WRITEs must finish. No sync may finish.
             for _ in range(16):
                 require(select.select([send.pipes[0]], [], [], 5)[0], "log I/O blocked WRITE admission")
@@ -117,7 +120,7 @@ def checks(binary):
         # while a second group is visible. Fail every waiter and fence.
         parent, child = socket.socketpair()
         parent.settimeout(30)
-        with parent, child, mount(*workers, crash=True, barrier=(link, child)) as send:
+        with parent, child, mount(*workers, packets=packets, crash=True, barrier=(link, child)) as send:
             file = driver["opened"](send, flags=FLAGS)
             ino, fh = file
             link.symlink_to(leg)
@@ -190,8 +193,10 @@ def run(binary, workers, args):
             opts.extend(["--parallel-reads"])
         if args.classic:
             opts.append("--classic-loop")
+        if args.receivers:
+            opts.extend(["--log-receivers", str(args.receivers)])
         with parent, child, patch.dict(os.environ, env), mount(
-                *opts, trace=trace, barrier=(link, child), packets=args.cpu) as send:
+                *opts, trace=trace, barrier=(link, child), packets=args.cpu or bool(args.receivers)) as send:
             ino = unpack_from("Q", send(1, 1, b"file\0"))[0]
             file = ino, 0
             if args.mixed:
@@ -247,12 +252,15 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--cpu", action="store_true", help="CPU with scheduled and saturated packet input")
-    parser.add_argument("--classic", action="store_true")
+    loop = parser.add_mutually_exclusive_group()
+    loop.add_argument("--classic", action="store_true")
+    loop.add_argument("--receivers", type=int, choices=(1, 2), help="use a whole-packet socket")
     args = parser.parse_args()
     if args.check:
-        checks(args.binary.resolve())
+        checks(args.binary.resolve(), args.receivers)
         raise SystemExit
     workers = [int(n) for n in args.workers.split(",")]
+    require(not args.receivers or min(workers) >= 2, "use --workers 32 with --receivers")
     args.senders = [int(n) for n in args.senders.split(",")]
     require(all(1 <= n <= 32 and 32 % n == 0 for n in args.senders), "sender counts must divide 32")
     require(not args.mixed or min(workers) >= 2, "held read needs a spare worker")

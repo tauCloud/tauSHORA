@@ -511,6 +511,10 @@ void dispatch_process(fuse_session* session, const fuse_buf* buf)
     {
         mark('P');
     }
+    if (const auto* gate = std::getenv("SHORAFS_TEST_BATCH"); gate && !::access(gate, F_OK))
+    {
+        rendezvous();
+    }
     const auto start = costs ? cpu_ns() : 0;
     real_process(session, buf);
     if (costs)

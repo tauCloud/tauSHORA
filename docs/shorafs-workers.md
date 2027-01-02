@@ -22,6 +22,15 @@ The guard covers edits and the switch to the new durable prefix. A
 foreground FSYNC can release it for log I/O. The installer and native
 barriers can still stall the queue.
 
+The shared loop defaults to `--log-receivers 1`. With
+`--log-receivers 2` an extra thread can receive queued direct 4 KiB
+writes, copy pages and compute CRCs. It stops at the first other
+packet or a full 16-entry queue. Only the dispatch thread processes
+packets, in receive order. It can keep the guard for up to 16 ready
+writes and sends each success reply after unlocking. A handoff ends
+the batch. Fair queuing, tracing and request stats keep individual
+guard acquisitions. No second receiver runs during FSYNC lookahead.
+
 A file FSYNC can look ahead through at most 32 packets including itself.
 Only immediately readable small WRITEs and file FSYNCs join the burst.
 A lone sync goes straight through after a zero-time poll. Each saved sync
@@ -136,6 +145,8 @@ built with `-Denable-custom-io=true`.
 bin=bld/linux/x86_64/release
 testdir=tests/integration
 python3 -B "$testdir/shorafs-workers.py" "$bin" --check
+python3 -B "$testdir/shorafs-receivers.py" "$bin" --receivers 2
+python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --receivers 2 --senders 1,8
 python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --cpu --count 3072
 python3 -B "$testdir/shorafs-log-sync.py" "$bin" --direct --before "$old_bin"
 python3 -B "$testdir/shorafs-waits.py" "$bin"
@@ -164,6 +175,10 @@ Check the reported sync samples per write and actual io_uring use.
 
 ```sh
 probe=tests/integration/shorafs-worker-mount.py
+for n in 1 2; do
+  python3 -B tests/integration/shorafs-receivers.py "$bin" --mounted --receivers "$n"
+  python3 -B "$probe" "$bin" --modes no-open --rate --receivers "$n" --runs 2
+done
 python3 -B "$probe" "$bin" --classic --workers 1,2,32 --modes no-open --cases w1,w32
 python3 -B "$probe" "$bin" --workers 1,2,32 --modes no-open --cases w1,w32
 python3 -B "$probe" "$bin" --workers 32 --runs 3

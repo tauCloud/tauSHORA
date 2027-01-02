@@ -608,7 +608,26 @@ void log_maintenance::record_wait(log_interval& total, const char* reason, std::
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write, bool observe)
 {
     trace_wait("guard");
-    auto lock = write ? fs_.group_.acquire(fs_.mutex_, fs_.session_) : fs_.group_.enter(fs_.mutex_);
+    std::unique_lock<std::mutex> lock;
+    if (write && combining && combining->guard)
+    {
+        lock = std::move(combining->guard);
+        // A waiting writer owns an earlier admission turn. End this
+        // batch rather than skipping the sync cohort.
+        if (fs_.group_.queued())
+        {
+            lock.unlock();
+        }
+        else
+        {
+            trace_wait("combined");
+            fs_.session_.stats();
+        }
+    }
+    if (!lock)
+    {
+        lock = write ? fs_.group_.acquire(fs_.mutex_, fs_.session_) : fs_.group_.enter(fs_.mutex_);
+    }
     if (!write && !observe)
     {
         fs_.session_.stats();

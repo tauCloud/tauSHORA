@@ -1,14 +1,18 @@
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include "log_loop.hpp"
 
+#include <tau/shora/meta/write_log.hpp>
 #include "receive_gap.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -26,7 +30,185 @@ namespace
 {
 constexpr fuse_buf empty_buffer{}; // NOLINT(bugprone-invalid-enum-default-initialization) Zero denotes memory.
 
-// One thread receives a burst. It can pass the turn from inside a
+// During a burst the guard owner consumes the queue. The second
+// receiver never enters libfuse dispatch or waits for the guard.
+// Publish one whole packet at a time and stop at the first successor
+// so that only the owner ever looks past a barrier.
+class write_queue
+{
+    struct entry
+    {
+        fuse_buf buffer = empty_buffer;
+        std::optional<write_log::prepared_page> image;
+        int result = 0;
+
+        entry() = default;
+        entry(const entry&) = delete;
+        entry& operator=(const entry&) = delete;
+        entry(entry&&) = delete;
+        entry& operator=(entry&&) = delete;
+
+        ~entry()
+        {
+            std::free(buffer.mem);
+        }
+    };
+    enum class phase
+    {
+        idle,
+        requested,
+        reading,
+        stop
+    };
+    fuse_session* session_;
+    std::array<entry, 16> slots_;
+    alignas(64) std::atomic<unsigned> head_{0};
+    alignas(64) std::atomic<unsigned> tail_{0};
+    std::atomic<phase> state_{phase::idle};
+    std::jthread helper_;
+
+    void produce()
+    {
+        auto tail = tail_.load(std::memory_order_relaxed);
+        while (tail - head_.load(std::memory_order_acquire) < slots_.size())
+        {
+            auto& slot = slots_[tail % slots_.size()];
+            slot.result = fuse_session_receive_buf(session_, &slot.buffer);
+            if (slot.result == -EAGAIN || slot.result == -EINTR)
+            {
+                return;
+            }
+            // A terminal error or EOF follows all earlier packets.
+            if (slot.result > 0 && eligible(slot.buffer))
+            {
+                const auto* in = static_cast<const fuse_in_header*>(slot.buffer.mem);
+                const auto* write = reinterpret_cast<const fuse_write_in*>(in + 1);
+                const auto* data = reinterpret_cast<const std::uint8_t*>(write + 1);
+                try
+                {
+                    slot.image.emplace(std::span(data, 4096), in->nodeid, write->offset);
+                }
+                catch (const std::exception&)
+                {
+                    // Deliver the original packet. The ordinary callback
+                    // retries preparation and owns all error replies.
+                    slot.image.reset();
+                }
+            }
+            const bool last = !slot.image;
+            tail_.store(++tail, std::memory_order_release);
+            if (last)
+            {
+                return;
+            }
+        }
+    }
+
+    void run()
+    {
+        for (;;)
+        {
+            state_.wait(phase::idle);
+            auto request = phase::requested;
+            if (state_.compare_exchange_strong(request, phase::reading))
+            {
+                produce();
+                if (state_.exchange(phase::idle) == phase::stop)
+                {
+                    return;
+                }
+            }
+            else if (request == phase::stop)
+            {
+                return;
+            }
+        }
+    }
+
+public:
+    explicit write_queue(fuse_session* session)
+        : session_(session)
+        , helper_([this] { run(); })
+    {
+    }
+
+    ~write_queue()
+    {
+        state_.store(phase::stop);
+        state_.notify_one();
+    }
+
+    static bool eligible(const fuse_buf& buf)
+    {
+        if ((buf.flags & FUSE_BUF_IS_FD) || buf.size != sizeof(fuse_in_header) + sizeof(fuse_write_in) + 4096)
+        {
+            return false;
+        }
+        const auto* in = static_cast<const fuse_in_header*>(buf.mem);
+        const auto* body = reinterpret_cast<const fuse_write_in*>(in + 1);
+        return in->opcode == FUSE_WRITE && in->len == buf.size && body->size == 4096 && !(body->offset % 4096)
+               && !(body->fh >> 63) && !(body->write_flags & FUSE_WRITE_CACHE) && (body->flags & O_DIRECT)
+               && !(body->flags & (O_APPEND | O_SYNC | O_DSYNC));
+    }
+
+    void start()
+    {
+        state_.store(phase::requested);
+        state_.notify_one();
+    }
+
+    bool ready() const
+    {
+        return head_.load(std::memory_order_relaxed) != tail_.load(std::memory_order_acquire);
+    }
+
+    int result() const
+    {
+        return slots_[head_.load(std::memory_order_relaxed) % slots_.size()].result;
+    }
+
+    bool prepared() const
+    {
+        return ready() && slots_[head_.load(std::memory_order_relaxed) % slots_.size()].image.has_value();
+    }
+
+    // Called without the request guard. Reclaim an unstarted receive
+    // turn immediately. An active reader uses only nonblocking reads.
+    bool pending()
+    {
+        for (;;)
+        {
+            auto phase_now = state_.load();
+            if (ready())
+            {
+                return true;
+            }
+            if (phase_now == phase::idle
+                || (phase_now == phase::requested && state_.compare_exchange_strong(phase_now, phase::idle)))
+            {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+    }
+
+    const write_log::prepared_page* pop(fuse_buf& buffer, std::optional<write_log::prepared_page>& image)
+    {
+        auto head = head_.load(std::memory_order_relaxed);
+        auto& slot = slots_[head % slots_.size()];
+        std::swap(buffer, slot.buffer);
+        const write_log::prepared_page* result = nullptr;
+        if (slot.image)
+        {
+            result = &image.emplace(*slot.image);
+            slot.image.reset();
+        }
+        head_.store(head + 1, std::memory_order_release);
+        return result;
+    }
+};
+
+// One thread owns dispatch. It can pass the turn from inside a
 // callback, retaining its own buffer and req. The last worker to finish
 // slow work is the next spare. The idle stack and turn transfers use
 // mutex_. Only the receiver accesses the packet queue between transfers.
@@ -69,6 +251,7 @@ class receivers
     std::vector<worker*> idle_;
     bool vacant_ = false, stopped_ = false;
     int result_ = 0;
+    std::unique_ptr<write_queue> queue_;
 
     // Only the receiver touches these. Save complete FSYNC packets before
     // libfuse creates a request. Let already readable small writes join the
@@ -188,6 +371,42 @@ class receivers
         }
     }
 
+    // Keep one receive turn and at most one guard through a bounded
+    // batch. Never poll, wait for preparation or send a success reply
+    // with the guard held. A callback can still yield the turn.
+    void combine(worker& self, const write_log::prepared_page* first)
+    {
+        write_batch batch;
+        batch.image = first;
+        std::array<fuse_req_t, 16> replies{};
+        unsigned count = 0;
+        std::optional<write_log::prepared_page> next;
+        for (;;)
+        {
+            combining = &batch;
+            fuse_session_process_buf(session_, &self.buffer);
+            combining = nullptr;
+            if (!batch.reply)
+            {
+                break;
+            }
+            replies[count++] = std::exchange(batch.reply, nullptr);
+            if (!self.active || count == replies.size() || !queue_->prepared())
+            {
+                break;
+            }
+            batch.image = queue_->pop(self.buffer, next);
+        }
+        if (batch.guard)
+        {
+            batch.guard.unlock();
+        }
+        for (auto* req : std::span(replies).first(count))
+        {
+            fuse_reply_write(req, 4096);
+        }
+    }
+
     int receive(worker& self)
     {
         receive_gap gaps;
@@ -212,6 +431,25 @@ class receivers
                 dispatch(self.buffer);
                 continue;
             }
+            if (queue_ && queue_->pending())
+            {
+                if (const int result = queue_->result(); result <= 0)
+                {
+                    return result;
+                }
+                std::optional<write_log::prepared_page> image;
+                if (const auto* first = queue_->pop(self.buffer, image))
+                {
+                    combine(self, first);
+                }
+                else
+                {
+                    dispatch(self.buffer);
+                }
+                small = false;
+                gaps = {};
+                continue;
+            }
             const int n = fuse_session_receive_buf(session_, &self.buffer);
             if (n > 0)
             {
@@ -225,7 +463,15 @@ class receivers
                 {
                     gaps = {};
                 }
-                dispatch(self.buffer);
+                if (queue_ && !count_ && write_queue::eligible(buf) && ready(0) == 1)
+                {
+                    queue_->start();
+                    combine(self, nullptr);
+                }
+                else
+                {
+                    dispatch(self.buffer);
+                }
             }
             else if (n == -EAGAIN)
             {
@@ -294,7 +540,7 @@ public:
     {
     }
 
-    int loop(unsigned workers)
+    int loop(unsigned workers, unsigned limit)
     {
         struct stat status{};
         if (::fstat(fd_, &status) < 0)
@@ -312,6 +558,14 @@ public:
         std::vector<std::jthread> spares;
         try
         {
+            if (limit == 2)
+            {
+                if (!S_ISCHR(status.st_mode) && !S_ISSOCK(status.st_mode))
+                {
+                    return -EINVAL;
+                }
+                queue_ = std::make_unique<write_queue>(session_);
+            }
             idle_.reserve(workers);
             spares.reserve(workers - 1);
             for (unsigned i = 1; i < workers; ++i)
@@ -341,9 +595,9 @@ public:
 };
 } // namespace
 
-int log_loop(fuse_session* session, unsigned workers)
+int log_loop(fuse_session* session, unsigned workers, unsigned limit)
 {
     receivers pool(session);
-    return pool.loop(workers);
+    return pool.loop(workers, limit);
 }
 } // namespace tau::shora::cli

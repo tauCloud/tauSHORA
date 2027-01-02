@@ -311,7 +311,8 @@ void callbacks<
         {
             if (page->source.size() == 4_KiB && page->offset >= 0 && !(page->offset % 4_KiB))
             {
-                page->prepared = &prepared.emplace(page->source, page->ino, page->offset);
+                const auto* queued = cli::combining ? cli::combining->image : nullptr;
+                page->prepared = queued ? queued : &prepared.emplace(page->source, page->ino, page->offset);
             }
         }
         auto hold = acquire(head);
@@ -473,6 +474,12 @@ void callbacks<
                 if (page->reply)
                 {
                     timer.stop();
+                    if (cli::combining && cli::pass_receiver && !fair && !stats && !state.trace)
+                    {
+                        cli::combining->guard = std::move(hold);
+                        cli::combining->reply = req;
+                        return;
+                    }
                     hold.unlock();
                     sample.reply = fuse_reply_write(req, page->source.size());
                 }
@@ -1864,6 +1871,7 @@ struct frontend_options
     bool nearby_mirror_reads = false;
     bool join_raid6_reads = false;
     unsigned workers = 1;
+    unsigned receivers = 0;
     unsigned uring_depth = 0;
     bool clone_fd = false;
     bool classic_loop = false;
@@ -2127,7 +2135,7 @@ fs_read_ahead::statistics serve(
 #if FUSE_VERSION >= 312
         if (mount_state::logged && pool && fs.writable() && !options.classic_loop && !options.clone_fd && !state.uring)
         {
-            result = cli::log_loop(session.get(), options.workers);
+            result = cli::log_loop(session.get(), options.workers, options.receivers ? options.receivers : 1);
         }
         else
         {
@@ -2512,6 +2520,12 @@ int main(int argc, char** argv)
                     option == "--adaptive-requests" ? cli::fair_requests::poll : std::chrono::milliseconds{};
                 frontend.fair = std::make_unique<cli::fair_requests>(grace);
             }
+            else if (op == "mount" && option == "--log-receivers" && first < argc)
+            {
+                const auto count = number(argv[first++]);
+                require(!frontend.receivers && count && count <= 2, errc::invalid, "expected 1 or 2 log receivers");
+                frontend.receivers = static_cast<unsigned>(count);
+            }
             else if (op == "mount" && option == "--classic-loop")
             {
                 require(!frontend.classic_loop, errc::invalid, "duplicate --classic-loop");
@@ -2687,7 +2701,7 @@ int main(int argc, char** argv)
             "[--tier-recent-writes] "
             "[--pace-resets] [--kernel-cache [--no-open|--parallel-direct-writes]] [--fuse-debug] [--trace-requests] "
             "[--request-stats|--path-stats] "
-            "[--member-stats] [--workers N [--clone-fd|--classic-loop]] "
+            "[--member-stats] [--workers N [--clone-fd|--classic-loop|--log-receivers N]] "
             "[--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads "
@@ -2703,6 +2717,13 @@ int main(int argc, char** argv)
             !drain_log || (!logs.empty() && writable),
             errc::invalid,
             "--drain-log needs a writable --write-log mount"
+        );
+        require(
+            !frontend.receivers
+                || (writable && !logs.empty() && frontend.workers > 1 && frontend.receivers <= frontend.workers
+                    && !frontend.uring_depth && !frontend.clone_fd && !frontend.classic_loop),
+            errc::invalid,
+            "--log-receivers needs the shared writable log loop and enough workers"
         );
         require(
             !frontend.classic_loop || (writable && !logs.empty() && !frontend.uring_depth && !frontend.clone_fd),
