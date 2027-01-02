@@ -753,6 +753,14 @@ def layouts():
         print("PASS", layout, "large file, sparse tail, collection and truncate", flush=True)
 
 
+def daemon_user_clock(pid):
+    # Linux stat field 14, in clock ticks for the whole thread group.
+    # The virtual clock's raw tick samples can alias periodic requests.
+    path = Path(f"/proc/{pid}/stat")
+    ticks = os.sysconf("SC_CLK_TCK")
+    return lambda: int(path.read_bytes().rsplit(b")", 1)[1].split()[11]) * 10**9 // ticks
+
+
 def daemon_clock(pid):
     # The process clock includes the dispatch threads and maintenance.
     clock = ctypes.c_int()

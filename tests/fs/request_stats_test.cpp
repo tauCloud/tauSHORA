@@ -1,4 +1,5 @@
 #include "../../apps/shorafs/fair_requests.hpp"
+#include "../../apps/shorafs/receive_gap.hpp"
 #include "../../apps/shorafs/request_stats.hpp"
 #include "../support/cases.hpp"
 #include "../support/harness.hpp"
@@ -321,6 +322,20 @@ void concurrent_recording()
 
 void shorafs_request_stats_tests()
 {
+    using namespace std::chrono_literals;
+    cli::receive_gap gaps;
+    gaps.observe(10us);
+    gaps.observe(10us);
+    check(gaps.budget() == 0ns, "isolated requests armed polling");
+    gaps.observe(10us);
+    check(gaps.budget() == 22us, "missing short receive window");
+    for (int i = 0; i < 100; ++i)
+    {
+        gaps.observe(45us);
+    }
+    check(gaps.budget() == 50us, "unbounded receive polling");
+    gaps.observe(51us);
+    check(gaps.budget() == 0ns, "slow stream kept polling");
     transport_counts();
     paired_maxima();
     two_read_admissions();

@@ -10,6 +10,7 @@ import select
 import socket
 from struct import pack, unpack_from
 import subprocess
+import time
 from unittest.mock import patch
 
 from shorafs import require
@@ -138,6 +139,30 @@ def checks(binary):
         print("PASS failed head fences both groups and preserves previous cut", flush=True)
 
 
+def cpu_samples(send, file, client, count):
+    # Include all daemon threads. User time is quantized in ticks.
+    total = driver["daemon_clock"](send.pid)
+    user_clock = driver["daemon_user_clock"](send.pid)
+    source, target = send.pipes
+    for depth, rate in ((1, 1000), (1, 10000), (1, 0), (32, 0)):
+        params = (file[0], depth, 1, count, 0, 0, PAGES, 1, rate)
+        start = time.monotonic_ns()
+        before = total()
+        user = user_clock()
+        result = subprocess.run([client, *map(str, params)], stdin=source, stdout=target,
+                                stderr=subprocess.PIPE, text=True, timeout=120)
+        user = user_clock() - user
+        used = total() - before
+        wall = time.monotonic_ns() - start
+        require(not result.returncode, result.stderr)
+        print(depth, rate, result.stderr.strip(), round(user/count/1000, 2),
+              round(used/count/1000, 2), round(100*used/wall, 2), flush=True)
+        driver["sync"](send, file)
+    before = total()
+    time.sleep(.4)
+    print("idle core %", round((total()-before)/4e6, 2))
+
+
 def run(binary, workers, args):
     client = args.binary.resolve() / "shorafs_stress"
     with driver["volume"](binary, legs=1, size=512 << 20, large=True, dirty=True) as (mount, member, _):
@@ -161,10 +186,12 @@ def run(binary, workers, args):
         if args.mixed:
             env["SHORAFS_TEST_SLOW_READ"] = "1"
         opts = ["--kernel-cache", "--no-open", "--cache-bytes", "0", "--workers", str(workers)]
+        if args.cpu:
+            opts.extend(["--parallel-reads"])
         if args.classic:
             opts.append("--classic-loop")
         with parent, child, patch.dict(os.environ, env), mount(
-                *opts, trace=trace, barrier=(link, child)) as send:
+                *opts, trace=trace, barrier=(link, child), packets=args.cpu) as send:
             ino = unpack_from("Q", send(1, 1, b"file\0"))[0]
             file = ino, 0
             if args.mixed:
@@ -180,6 +207,9 @@ def run(binary, workers, args):
             require(parent.recv(1) == b"B", "installer did not reach barrier")
             try:
                 order = [(1, 1)] + [(32, n) for n in args.senders]
+                if args.cpu:
+                    cpu_samples(send, file, client, args.count)
+                    order = []
                 for depth, threads in order:
                     for sync in ([0, 1] if args.sync else [0]):
                         count = args.count if not sync else args.sync
@@ -216,6 +246,7 @@ if __name__ == "__main__":
     parser.add_argument("--sync", type=int, default=0, help="also run this many WRITE/fdatasync pairs")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--cpu", action="store_true", help="CPU with scheduled and saturated packet input")
     parser.add_argument("--classic", action="store_true")
     args = parser.parse_args()
     if args.check:
@@ -226,7 +257,12 @@ if __name__ == "__main__":
     require(all(1 <= n <= 32 and 32 % n == 0 for n in args.senders), "sender counts must divide 32")
     require(not args.mixed or min(workers) >= 2, "held read needs a spare worker")
     require(args.count >= PAGES and args.count % 32 == 0 and args.sync >= 0 and args.sync % 32 == 0, "use multiples of 32")
-    print("binary workers depth senders sync operations iops p50_us p99_us", flush=True)
+    if args.cpu:
+        require(not (args.mixed or args.classic or args.sync or args.before) and workers == [32],
+                "--cpu needs --workers 32 on the shared loop")
+        print("depth target iops p50_us p99_us user_us total_us core_pct", flush=True)
+    else:
+        print("binary workers depth senders sync operations iops p50_us p99_us", flush=True)
     for i in range(args.runs):
         cases = [(exe, n) for n in workers for exe in (args.before, args.binary) if exe]
         for exe, n in cases[::(-1 if i % 2 else 1)]:

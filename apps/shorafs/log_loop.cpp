@@ -1,6 +1,8 @@
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include "log_loop.hpp"
 
+#include "receive_gap.hpp"
+
 #include <array>
 #include <cerrno>
 #include <condition_variable>
@@ -122,6 +124,30 @@ class receivers
         return ::poll(&pfd, 1, timeout);
     }
 
+    void wait_for_packet(receive_gap& gaps, bool small) const
+    {
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        const auto until = start + gaps.budget();
+        // Only the owner of reception gets here. No guard or pool lock.
+        while (small && clock::now() < until)
+        {
+            if (ready(0) != 0)
+            {
+                gaps.observe(clock::now() - start);
+                return;
+            }
+        }
+        // A signal can land on any thread. Recheck exit even when idle.
+        while (!fuse_session_exited(session_) && ready(250) == 0)
+        {
+        }
+        if (small)
+        {
+            gaps.observe(clock::now() - start);
+        }
+    }
+
     void dispatch(fuse_buf& buf)
     {
         const auto* in = static_cast<const fuse_in_header*>(buf.mem);
@@ -164,6 +190,8 @@ class receivers
 
     int receive(worker& self)
     {
+        receive_gap gaps;
+        bool small = false;
         pass_receiver = pass;
         while (self.active && !fuse_session_exited(session_))
         {
@@ -187,6 +215,16 @@ class receivers
             const int n = fuse_session_receive_buf(session_, &self.buffer);
             if (n > 0)
             {
+                const auto& buf = self.buffer;
+                const auto* in = static_cast<const fuse_in_header*>(buf.mem);
+                const auto op = (buf.flags & FUSE_BUF_IS_FD) ? 0 : in->opcode;
+                small = (op == FUSE_WRITE && buf.size == sizeof(fuse_in_header) + sizeof(fuse_write_in) + 4096)
+                        || (op == FUSE_READ && buf.size == sizeof(fuse_in_header) + sizeof(fuse_read_in)
+                            && reinterpret_cast<const fuse_read_in*>(in + 1)->size == 4096);
+                if (!small)
+                {
+                    gaps = {};
+                }
                 dispatch(self.buffer);
             }
             else if (n == -EAGAIN)
@@ -197,11 +235,7 @@ class receivers
                 }
                 else
                 {
-                    // A signal can land on any thread. Check exit while
-                    // idle even if it did not interrupt this receiver.
-                    while (!fuse_session_exited(session_) && ready(250) == 0)
-                    {
-                    }
+                    wait_for_packet(gaps, small);
                 }
             }
             else if (n != -EINTR)
@@ -267,7 +301,7 @@ public:
         {
             return -errno;
         }
-        if (S_ISCHR(status.st_mode))
+        if (S_ISCHR(status.st_mode) || S_ISSOCK(status.st_mode))
         {
             const int flags = ::fcntl(fd_, F_GETFL);
             if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) < 0)

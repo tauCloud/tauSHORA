@@ -544,6 +544,11 @@ int dispatch_mount(fuse_session* session, const char* directory)
     }
     // Keep poll on the request fd in sync with the next packet.
     std::setvbuf(stdin, nullptr, _IONBF, 0);
+    static const bool packets = []
+    {
+        struct stat status{};
+        return !::fstat(STDIN_FILENO, &status) && S_ISSOCK(status.st_mode);
+    }();
     fuse_custom_io io{};
     io.writev = [](int, iovec* data, int count, void*)
     {
@@ -576,6 +581,16 @@ int dispatch_mount(fuse_session* session, const char* directory)
         if (measure)
         {
             timing.finish();
+        }
+        if (packets)
+        {
+            const auto n = ::read(STDIN_FILENO, data, size);
+            if (n)
+            {
+                return n;
+            }
+            errno = ENODEV;
+            return -1;
         }
         // The first field of fuse_in_header includes the header itself.
         // Serialize input framing when several libfuse workers are reading.

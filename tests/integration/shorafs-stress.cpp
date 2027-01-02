@@ -52,7 +52,7 @@ struct barrier_request
 
 struct test
 {
-    const unsigned ino, depth, senders, count, sync, pages, files;
+    const unsigned ino, depth, senders, count, sync, pages, files, rate;
     const bool mixed;
     std::atomic<unsigned> issued{0};
     std::mutex input, output;
@@ -69,7 +69,8 @@ struct test
         unsigned durable,
         bool reads,
         unsigned span,
-        unsigned inodes
+        unsigned inodes,
+        unsigned per_second
     )
         : ino(file)
         , depth(d)
@@ -78,6 +79,7 @@ struct test
         , sync(durable)
         , pages(span)
         , files(inodes)
+        , rate(per_second)
         , mixed(reads)
         , received(n)
         , start(n)
@@ -125,6 +127,7 @@ struct test
         cold.header.opcode = FUSE_READ;
         cold.read.size = page;
         cold.read.flags = O_RDONLY | O_DIRECT;
+        auto next = clock_type::now();
         const auto submit = [&](unsigned i)
         {
             if (i < count)
@@ -134,6 +137,13 @@ struct test
                 header.unique = first + i;
                 packet.write.offset = (position + 64ULL) * page;
                 packet.data.fill(1 + position % 251);
+                if (rate)
+                {
+                    std::this_thread::sleep_until(next);
+                    // Keep the offered rate across scheduler delays. A late
+                    // sender can catch up, still waiting for every reply.
+                    next += std::chrono::nanoseconds(1'000'000'000 / rate);
+                }
                 start[i] = clock_type::now();
                 send(packet);
             }
@@ -245,7 +255,7 @@ struct test
 
 int main(int argc, char** argv)
 {
-    check(argc >= 7 && argc <= 9);
+    check(argc >= 7 && argc <= 10);
     auto number = [&](unsigned i) { return static_cast<unsigned>(std::strtoul(argv[i], nullptr, 10)); };
     test trial(
         number(1),
@@ -255,12 +265,13 @@ int main(int argc, char** argv)
         number(5),
         number(6) != 0,
         argc >= 8 ? number(7) : 2048,
-        argc == 9 ? number(8) : 1
+        argc >= 9 ? number(8) : 1,
+        argc == 10 ? number(9) : 0
     );
     check(
-        trial.files && trial.pages && trial.sync <= 2 && trial.senders && trial.depth <= 32
-        && trial.depth >= trial.senders && trial.depth % trial.senders == 0 && trial.count >= trial.depth
-        && trial.count % trial.senders == 0
+        (!trial.rate || trial.depth == 1) && trial.files && trial.pages && trial.sync <= 2 && trial.senders
+        && trial.depth <= 32 && trial.depth >= trial.senders && trial.depth % trial.senders == 0
+        && trial.count >= trial.depth && trial.count % trial.senders == 0
     );
     trial.measure();
 }

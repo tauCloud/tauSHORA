@@ -14,7 +14,10 @@ With multiple workers on the shared FUSE descriptor, one thread receives and
 serves small requests. The others sleep. A cold read, large transfer,
 synchronous write, native sync wait or credit retry passes reception
 to the most recently parked worker. If all are busy the first finisher
-takes over. Buffers stay with their callbacks. There is no spin.
+takes over. Buffers stay with their callbacks. After three consecutive
+waits of at most 50 µs between small packets, the sole receiver polls
+for twice the smoothed gap plus 2 µs, capped at 50 µs. One longer wait,
+a different packet or a handoff resets it. Polling holds no guard.
 The guard covers edits and the switch to the new durable prefix. A
 foreground FSYNC can release it for log I/O. The installer and native
 barriers can still stall the queue.
@@ -133,6 +136,7 @@ built with `-Denable-custom-io=true`.
 bin=bld/linux/x86_64/release
 testdir=tests/integration
 python3 -B "$testdir/shorafs-workers.py" "$bin" --check
+python3 -B "$testdir/shorafs-workers.py" "$bin" --workers 32 --cpu --count 3072
 python3 -B "$testdir/shorafs-log-sync.py" "$bin" --direct --before "$old_bin"
 python3 -B "$testdir/shorafs-waits.py" "$bin"
 python3 -B "$testdir/shorafs-workers.py" "$bin" --before "$old_bin" --runs 7 --sync 1024

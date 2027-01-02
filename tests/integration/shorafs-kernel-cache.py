@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import stat
 from statistics import median
 from struct import pack, unpack_from
@@ -46,7 +47,7 @@ def opcodes(log):
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
 def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_barrier=None,
-             metadata_barrier=None, pass_fds=(), timeout=60, scan_barrier=None):
+             metadata_barrier=None, pass_fds=(), timeout=60, scan_barrier=None, packets=False):
     with tempfile.TemporaryFile() as log:
         extra = dict(pass_fds=pass_fds)
         if barrier or read_barrier or metadata_barrier or scan_barrier:
@@ -59,8 +60,14 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
             env = dict(os.environ, SHORAFS_TEST_SOCKET=str(channel.fileno()))
             env[key] = str(link)
             extra = dict(pass_fds=(channel.fileno(),), env=env)
-        proc = subprocess.Popen([fs, "mount", "files", "-", *options, *members],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, **extra)
+        command = [fs, "mount", "files", "-", *options, *members]
+        if packets:
+            reader, target = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with reader, target:
+                proc = subprocess.Popen(command, stdin=reader, stdout=subprocess.PIPE, stderr=log, **extra)
+                proc.stdin = os.fdopen(target.detach(), "wb", buffering=0)
+        else:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, **extra)
         seq = 0
 
         def receive():
