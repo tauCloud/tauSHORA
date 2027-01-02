@@ -751,6 +751,105 @@ void renewed_flush()
     fs.audit();
 }
 
+// Hold a foreground publication on the first leg. In a member
+// transfer it must yield the guard, and the installer must leave the
+// log alone until it ends. Between two retirement slices the installer
+// owns a frozen plan, so the same sync must keep the guard instead.
+void foreground_publication(bool sliced)
+{
+    using namespace std::chrono_literals;
+    installation disk(raid_layout::raid10);
+    const byte_buffer replacement(page, 211);
+    constexpr unsigned count = 512; // several retirement slices
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        {
+            const std::scoped_lock lock(mutex);
+            scatter(fs, count, 0);
+        }
+        std::promise<void> entered;
+        std::promise<void> intruded;
+        auto intrusion = intruded.get_future();
+        std::atomic<bool> held = false;
+        std::atomic<bool> first = true;
+        std::atomic<bool> started = false;
+        std::atomic<bool> yielded = false;
+        std::atomic<bool> overlapped = false;
+        std::atomic<std::thread::id> owner{};
+        const auto observe = [&]
+        {
+            if (std::this_thread::get_id() != owner.load())
+            {
+                if (held && !overlapped.exchange(true))
+                {
+                    intruded.set_value();
+                }
+                return;
+            }
+            if (first.exchange(false))
+            {
+                held = true;
+                entered.set_value();
+                // Only a defect ends this wait early.
+                intrusion.wait_for(300ms);
+                held = false;
+            }
+        };
+        disk.legs[0]->before_write = observe;
+        disk.legs[0]->before_barrier = observe;
+        std::future<void> client;
+        const auto publish = [&]
+        {
+            if (started.exchange(true))
+            {
+                return;
+            }
+            client = std::async(
+                std::launch::async,
+                [&]
+                {
+                    const std::scoped_lock lock(mutex);
+                    owner = std::this_thread::get_id();
+                    fs.write(2, 0, replacement);
+                    fs.sync(true);
+                }
+            );
+            check(entered.get_future().wait_for(30s) == std::future_status::ready, "missing foreground publication");
+            const std::unique_lock probe(mutex, std::try_to_lock);
+            yielded = probe.owns_lock();
+        };
+        auto& barrier = disk.rig.metadata.simulated.front()->before_barrier;
+        if (!sliced)
+        {
+            barrier = publish;
+        }
+        {
+            std::unique_lock guard(mutex);
+            const auto between = sliced ? std::function<void()>(publish) : std::function<void()>{};
+            const auto result = fs.background_step(guard, count, true, between);
+            check(result.pages == count, "short turn beside a publication");
+        }
+        barrier = {};
+        check(client.valid(), "no publication beside the installer");
+        client.get();
+        disk.legs[0]->before_write = {};
+        disk.legs[0]->before_barrier = {};
+        check(!overlapped, "installer used the log during a foreground publication");
+        check(yielded != sliced, sliced ? "sync yielded a frozen plan" : "sync held the guard in a member transfer");
+        const std::scoped_lock lock(mutex);
+        check(fs.stats().committed == fs.stats().visible, "missing foreground commit");
+    }
+    // Nothing flushed after the sync returned. Its data must survive.
+    installation cut(disk, policy::drop_all);
+    logged_session cold(cut.members(), "vol", cut.logs(), mode::writable);
+    check(cold.read(2, 0, page) == replacement, "lost a foreground commit");
+    cold.drain();
+    check(cold.read(2, 0, page) == replacement, "lost a foreground commit on drain");
+    cold.audit();
+}
+
 void held_readback()
 {
     using namespace std::chrono_literals;
@@ -930,6 +1029,8 @@ void logged_install_tests()
     grouped_files();
     held_flush();
     renewed_flush();
+    foreground_publication(false);
+    foreground_publication(true);
     held_readback();
     superseded_damage(64_KiB);
     superseded_damage(4_KiB); // The failed page is in a different native shard.
