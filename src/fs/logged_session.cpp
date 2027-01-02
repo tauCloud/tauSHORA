@@ -168,7 +168,7 @@ logged_session::logged_session(
     std::size_t minimum_write,
     logged_index_cache cache
 )
-    : state_(std::make_unique<state>())
+    : state_(std::make_shared<state>())
 {
     require(access == mode::writable || access == mode::read_only, errc::invalid, "invalid log session mode");
     require(access != mode::writable || now, errc::invalid, "missing session clock");
@@ -1005,6 +1005,11 @@ void logged_session::close()
 {
     auto& s = *state_;
     require(!s.busy, errc::resource, "write-back in progress");
+    require(
+        std::ranges::all_of(s.scans, [](const auto& stream) { return stream.job.expired(); }),
+        errc::resource,
+        "read window in progress"
+    );
     s.sync();
     s.array->close();
 }
@@ -3878,7 +3883,24 @@ std::function<void()> logged_session::prepare_read_hint(
 ) const
 try
 {
-    const auto& s = *state_;
+    auto& s = *state_;
+    if (s.writer && s.request_mutex)
+    {
+        if (length >= 128_KiB)
+        {
+            if (auto hint = s.scan_hint(ino, offset, length))
+            {
+                // The worker pool normally joins first. Keep the array,
+                // band allocator and caches alive through the last pin.
+                return [keep = state_, fill = std::move(hint)] { fill(); };
+            }
+            return {};
+        }
+        if (length == page && ++s.scan_tick % 1024 == 0)
+        {
+            s.trim_scans();
+        }
+    }
     if (!s.writer || length != page || offset % page)
     {
         return {};

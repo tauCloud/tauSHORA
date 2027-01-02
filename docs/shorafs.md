@@ -364,7 +364,10 @@ disables it. The forward window uses at most half the cache, shared
 between streams. RAID10 can also read a separate span on the other copy.
 The in-flight limit controls admission of speculative reads. Demand can
 exceed it. File caches, index pages and the FUSE `--read-ahead` window
-have separate budgets.
+have separate budgets. With parallel reads, writable logged RAID10 can
+temporarily add up to 512 MiB of verified shards for
+[fragmented scans](shorafs-parallel-reads.md#fragmented-scans).
+The native window and in-flight limits still apply.
 
 On concurrent members, a sustained single RAID10 scan can
 [queue two paired refills](shorafs-read-sequence.md#queued-refills).

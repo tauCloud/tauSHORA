@@ -118,6 +118,185 @@ shard and expected CRC. The file proof still has to pass. A stale or
 failed fill can leave a guarded demand miss. The log commit, checkpoint
 verification and recovery rules are unchanged.
 
+## Fragmented scans
+
+On writable logged RAID10 with parallel reads, track two streams by
+inode, request size and file position. Aligned requests of 128 KiB to
+1 MiB must advance and cover four of the last eight positions or 12
+of 32. Sample 1 MiB for at least eight physical runs. Long extents
+keep the native window. Fragmented scans start at 64 MiB and double
+up to 256 MiB while the previous shard set fits half the share.
+Two active streams target at most 128 MiB each. With dirty pages
+and at least eight new edits since the last window, use 64 MiB
+to limit lookahead and time to the next reply.
+
+Probe one extent first. Count runs while walking 32 KiB per request
+guard acquisition. Deduplicate whole shards including proof edges.
+Collect checksums for up to eight sorted addresses per acquisition.
+A miss fetches outside the guard and retries only that mapping slice
+or checksum address. Carry no reader pointers or pins across retries.
+Sort by member and offset, balance short runs across copies and split
+long ones once. Issue up to 2 MiB per drive per batch within a band.
+
+Each slice and batch resolves the current reader and checks EOF.
+Before each batch check the zone, generation, band and sealed range,
+then pin each participating band through I/O. Readers in the same
+window share the fill. A log waiter cancels between batches. Demand
+handles missed shards and reports damage. Close rejects a live fill.
+The mount joins callbacks before closing the session.
+
+The extra shard budget is 512 MiB per session, also capped at one
+eighth of Linux MemAvailable rounded down to a power of two at fill
+time. Below 128 MiB of budget skip the fill. Displaced, idle and
+clean streams release their allowance. A separate LRU protects the
+native cache. On shrink a refill worker unlinks at most eight shards
+per lock acquisition and frees them outside the lock. Add the native
+LRU (64 MiB default), up to 8 MiB per four-drive batch charged to the existing
+in-flight limit, and planning space. Each job holds at most 131,072
+address pairs (2 MiB), plus shard and command tables and one pin per drive.
+`--path-stats` reports `fragment_windows` and `fragment_peak_bytes`
+(largest planned shard set, including cache hits).
+
+### Pack count and disk time
+
+`logged_session::state::publish` walks ordered `touched` inodes, then
+each inode's ordered pages. Both ordinary and grouped inline installs
+append in this order even with `sort_writes` off in selection. Direct
+references already have addresses. Later replacements can leave gaps
+in a pack. The [placement test](../tests/fs/logged_reads_test.cpp)
+checks the physical bytes of an 8,448-page group with two inodes.
+
+Build `xmake -P . -j 3 shora_fs_fragmented` with benchmarks enabled.
+Run `"$bin/shora_fs_fragmented"`. The [model](../benchmarks/shorafs-fragmented.cpp)
+draws 3,600,000 uniform 4 KiB overwrites of a dense 32 GiB file
+(seed 620, 2,928,020 distinct pages). Deduplicate within each turn
+and append in order. At 16,384 inputs per turn this gives 220 packs.
+An 8 MiB range touches 200–219 of them, 32 MiB touches 219–220
+and every larger range touches all 220. The original trace has no
+turn sizes. At 4,096 and 2,560 inputs there are 879 and 1,407 packs
+and the fixed model gives only 51.94 and 34.37 MiB/s at 256 MiB.
+
+Four members, 64 KiB shards, independent cold windows. Seeks are mean
+discontinuities per window across all members. Payload is mean / peak
+MiB of whole shards. Rates are useful MiB/s. The ceiling divides
+[fixed service](shorafs-random-writes.md#member-service) by four with
+perfect overlap for these commands. Fixed and forward wait after each
+batch. Both use 250 MiB/s and 100 µs per command. Fixed charges 10 ms
+per discontinuity. [Forward](../tests/support/read_timing.hpp) uses
+the cheaper of streaming a forward gap and 6.17 ms, 8 ms backwards.
+
+| Window MiB | Seeks | Payload MiB | Fixed ceiling | Fixed | Forward |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 251 | 23.41 / 24.88 | 12.19 | 11.64 | 18.29 |
+| 32 | 409 | 58.18 / 59.62 | 29.31 | 28.84 | 44.85 |
+| 64 | 444 | 103.90 / 105.69 | 52.22 | 51.62 | 78.43 |
+| 128 | 444 | 195.34 / 197.19 | 97.12 | 96.13 | 140.98 |
+| 256 | 444 | 378.19 / 380.19 | 170.40 | 168.85 | 234.32 |
+
+This models installed data only. It omits metadata, CPU, zone
+boundaries, hot retention, collection, log hits and competing I/O.
+The 8 MiB row also sorts physically. It is no measurement of the old
+demand path.
+
+### Paired scans
+
+Run with two compatible release directories. Omit `--before "$old"`
+for regression checks alone. Repeat with `--mib 256` for the short file.
+
+```sh
+SHORA_SCAN_TRACE=1 SHORA_LOG_TRACE=1 python3 tests/integration/shorafs-fragmented.py \
+    "$bin" --before "$old" --mib 512 --control
+```
+
+The [test](../tests/integration/shorafs-fragmented.py)
+uses disposable file members, one 4 GiB log with 512-byte alignment,
+`--kernel-cache --no-open --workers 32 --parallel-reads` and 1 MiB
+direct reads at depth 16. It drains after each set of distinct random
+overwrites, reopens for each trial and checks every reply. Add
+`--dispatch` for libfuse packets and shutdown during a blocked scan.
+This bypasses the kernel. Remounting clears daemon caches. The host
+page cache can stay warm. The mounted driver uses threaded direct I/O.
+
+For the full scan on a mounted, already prepared 32 GiB file, repeat
+on each build after remount with the same drained image.
+
+```sh
+fio --name=scan --filename="$mnt/base" --readonly --allow_file_create=0 \
+    --ioengine=libaio --direct=1 --rw=read --bs=1m --iodepth=16 --size=32g
+```
+
+One 512 MiB packet run on a shared host. Before is the merged
+fragmented reader with paired log heads and wide write-back. Commands
+include speculation. Rates include pipe transfers and reply checks.
+Two readers scan disjoint halves. Side reads sample the whole file.
+Side writes replace identical bytes in the second half. Each mixed
+run pairs one 4 KiB operation with each 1 MiB read at total depth 32.
+
+| Rewritten | Readers | Member reads before → after | Scan MiB/s before → after |
+|---:|---|---:|---:|
+| 0% | One | 262 → 262 | 234 → 271 |
+| 5% | One | 333 → 331 | 159 → 174 |
+| 35% | One | 422 → 422 | 153 → 170 |
+| 70% | One | 619 → 618 | 129 → 145 |
+| 35% | Two | 557 → 591 | 168 → 155 |
+| 35% | With random reads | 774 → 858 | 141 → 138 |
+| 35% | Writes, stop halfway | 388 → 246 | 115 → 156 |
+| 35% | Writes, read to EOF | 433 → 448 | 141 → 142 |
+
+Side p99 was 88 → 102 ms for reads and 266 → 160 ms for the short
+write mix, 232 → 197 ms to EOF. Alone, 4,096 random reads trained no
+windows and ran at 6,124 → 7,579 IOPS. In the simulator a second file
+kept all 256 warm page hits during a blocked fill and after two fills.
+
+Before, the third window extended about 195 MiB past the halfway
+stop. The short mix fetched 610 → 350 MiB. The longest
+wait for a fill fell from 557 to 154 ms. To EOF both fetched about
+694 MiB. With `--control` the extra run disables parallel reads,
+including the large-read FIFO, and got 140 and 132 MiB/s respectively.
+No mixed window was cancelled. There were no log retries and the few
+hundred page writes did not reach the half-full trigger. These runs
+cannot establish HDD rates or writer latency under log pressure.
+
+On a 256 MiB file, medians of three packet runs with side writes
+were 125 → 111 MiB/s halfway and 132 → 130 MiB/s to EOF. The short
+mix fetched 266 → 181 MiB, with a maximum hint time of 304 → 175 ms
+(median). The extra reads explain wasted I/O. Reducing them did
+not consistently improve throughput.
+
+### Request guard
+
+`SHORA_SCAN_TRACE=1` reports each window's holds in ns, including the
+initial probe, cold retries, budget changes and completion. Exclude
+lock acquisition, unlocked I/O and the final demand read. Same packet
+run, one full window per row. The earlier build had the same elapsed
+timers added. With only 21 and 69 samples its nearest-rank p99.9 is
+the maximum. All times below are µs.
+
+| Rewritten | MiB | Before p99.9 / max | After holds | After p99.9 / max | After thread CPU p99.9 / max |
+|---:|---:|---:|---:|---:|---:|
+| 35% | 64 | 308 / 308 | 2,235 | 4,433 / 7,794 | 32 / 48 |
+| 35% | 256 | 2,671 / 2,671 | 8,931 | 4,126 / 9,552 | 45 / 151 |
+| 70% | 64 | 461 / 461 | 2,285 | 152 / 5,293 | 50 / 153 |
+| 70% | 256 | 3,248 / 3,248 | 9,131 | 4,228 / 5,916 | 41 / 810 |
+
+The 100 µs elapsed target was missed. At the four longest holds
+the thread used 33, 42, 36 and 36 µs of CPU respectively. The cap on
+work per slice cannot bound time off CPU. Trace storage adds up to
+4 MiB per active job.
+
+### Relocation after a scan
+
+Design only. Record costly ranges across repeated scans. Relocate
+only if expected future seeks saved exceed append, verification,
+checkpoint and eventual collection time. Require an idle installer,
+no waiters or backlog and enough space above reserves. Use ordinary
+collection with fresh verified reads in file order. Recheck the inode,
+extents, generations, proofs and absence of dirty overlays before
+copying and before publication. Abandon on change or foreground work.
+Preserve holes, timestamps and log recovery points. Release old storage
+only after checkpoint verification. A scan alone cannot authorize a
+write or prove that the file remained unchanged.
+
 ## Timed logged reads
 
 With `--benchmarks=y`, build `xmake -P . -j 4 shora_fs_logged_reads`
@@ -205,6 +384,10 @@ an unrelated `O_DSYNC` overwrite, fsync and a conflicting overwrite.
 
 Run `"$bin/shora_tests" "write log reads"` for the
 [simulator](../tests/fs/logged_reads_test.cpp).
+The fragmented scan crosses more checksum leaves than the four-page
+test cache holds. An interrupted member command leaves a miss for
+demand. With a damaged primary, demand reads the mirror and queues
+one repair. Scrub and copy confirm the finding, with one band repaired.
 On remount the test holds the first device read and requires a data
 command with the guard free. With a small cache it holds eight checksum
 reads per member across writes, sync, installation and truncate. Separate
@@ -217,8 +400,8 @@ With 1 MiB requests at depth 16 the test read 256 MiB in 140
 commands, split 37, 37, 33 and 33 across the four members.
 
 The test holds a member read across 32 individually synced 4 KiB
-overwrites. With 512-byte frames they issued 194 writes (368,640 bytes,
-190 FUA) and two flushes across two log legs. Only the first body included
+overwrites. With paired 512-byte heads they issued 130 writes (368,640 bytes,
+126 FUA) and two flushes across two log legs. Only the first body included
 a segment header. No foreground write needed HDD I/O.
 
 The test also covers shifted long runs and short runs crossing two

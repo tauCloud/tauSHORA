@@ -160,6 +160,21 @@ void scheduling()
     check(!seeks.defer(640, 61000, 30000, 55000, 100), "lost seek hysteresis");
     check(seeks.defer(641, 61000, 30000, 61000, 100), "failed to resume seek deferral");
 
+    for (bool small : {false, true})
+    {
+        cli::drive_load recovered;
+        for (std::uint64_t i = 1; i <= 51; ++i)
+        {
+            recovered.sample(8 * i, i * 4_MiB, i * (small ? 64 : 2), 4_MiB, 0);
+            const auto due = i % 17 == 0;
+            check(recovered.defer(8 * i, 50000, 35000, 90000, 128, true) != due, "read starved a half-full log");
+            if (due)
+            {
+                recovered.started();
+            }
+        }
+    }
+
     // Same space, different remaining times. No pacing once a
     // whole additional turn fits, even at high occupancy.
     std::mt19937 rng(4721); // NOLINT(bugprone-random-generator-seed) Reproducible turn lengths.

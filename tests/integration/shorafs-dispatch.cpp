@@ -472,6 +472,7 @@ ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
     // Arm a data shard or a metadata page independently after mount.
     if (((size == 4608 || size == 8192) && !wait_for_driver(fd, "SHORAFS_TEST_LOG_READ"))
         || (size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
+        || (size > 65536 && !wait_for_driver(fd, "SHORAFS_TEST_SCAN"))
         || (size == 4096 && !wait_for_driver(fd, "SHORAFS_TEST_METADATA")))
     {
         return -1;

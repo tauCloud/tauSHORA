@@ -87,7 +87,7 @@ public:
         // A native barrier can take longer than the sample window.
         // Give resumed appends a fresh sample before starting another
         // checkpoint. Pressure and page deadlines still take precedence.
-        if (output && now >= stream_until_)
+        if (output && now >= stream_until_ && !draining_)
         {
             first_ = 0;
         }
@@ -121,7 +121,8 @@ public:
         std::uint64_t visible,
         std::uint64_t cold,
         std::uint64_t room,
-        std::uint64_t previous_ms
+        std::uint64_t previous_ms,
+        bool half_full = false
     )
     {
         if (!first_)
@@ -136,17 +137,21 @@ public:
         peak_room_ = std::max(peak_room_, room);
         // Count actual overwrite credits, including a smaller index or
         // data arena. Refill past the trigger before yielding completely.
-        draining_ = room <= peak_room_ / 2 || (draining_ && room < peak_room_ * 3 / 5);
+        draining_ = half_full || room <= peak_room_ / 2 || (draining_ && room < peak_room_ * 3 / 5);
         constexpr std::uint64_t group = 16384;
         if (room <= 2 * std::min(group, std::max<std::uint64_t>(64, cold)))
         {
             return false;
         }
+        // A fast stream can keep busy_until_ ahead of us forever. The
+        // first sample after replay can already be above half a ring.
+        if (draining_ && !quiet(now) && now - first_ >= previous_ms * std::min(2 * room, peak_room_) / peak_room_)
+        {
+            return false;
+        }
         if (now < seeks_until_)
         {
-            // Allow one turn time for reads at half full. Shorten
-            // that gap in proportion to the remaining credits.
-            return !draining_ || now - first_ < previous_ms * 2 * room / peak_room_;
+            return true;
         }
         // At startup there is no measured turn to cover the first
         // bandwidth sample. Give direct traffic one sampling interval.

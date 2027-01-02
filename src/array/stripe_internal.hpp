@@ -980,14 +980,14 @@ struct stripe_array::scan_refill
 // never held across I/O, nothing is taken under it, and it may be taken under any array lock.
 //
 // The stripe cache keeps verified shards of sealed stripes, keyed by (zone, generation, band, stripe,
-// shard), with the shard CRC they verified against; an LRU bound of stripe_cache_bytes. Invalidation:
+// shard), with the shard CRC they verified against. Logged file windows have a separate LRU and budget.
 // a sealed stripe's bytes never change within a generation (zones are append-only), so a hit needs the
 // generation, the band and the expected CRC of the read's own snapshot to match. A reset changes the
 // generation; a remap, a maintenance relocation or an ensure_band move changes the band (install_band);
 // rebuild and replacement (attach) and J5c's recover() clear everything; staged batches and tails are
 // never cached (reads copy them from RAM under L5), so staging and the batches that install them change
-// nothing cached; finish changes no sealed stripe. The reset and install hooks also free a zone's entries
-// at once. Read-ahead fills only this cache, so the same rule covers prefetched shards.
+// nothing cached; finish changes no sealed stripe. Reset and install also free the ordinary entries
+// for that zone. Fragmented scans retire stale keys with their windows.
 //
 // A cached shard was verified when it was read: media damage after that is not seen until the entry is
 // evicted (a demand read drops stream read-ahead it consumes to its end) or scrub, which reads through
@@ -1017,6 +1017,7 @@ struct stripe_array::read_state
         demand,
         once,
         scan,
+        fragment,
         low
     };
 
@@ -1138,6 +1139,11 @@ struct stripe_array::read_state
     std::list<entry> lru; // most recent first
     std::unordered_map<key, std::list<entry>::iterator, key_hash> index;
     std::size_t held = 0, limit = 0;
+    // Share keys but never spend demand capacity on a file window.
+    std::list<entry> fragments;
+    std::size_t extra = 0, fragment_held = 0;
+    void retire_fragments(std::unique_lock<std::mutex>& lock);
+    std::uint64_t fragment_windows = 0, fragment_peak_bytes = 0;
     std::vector<stream> streams;
     // End of the last request if it was a full scan request. Expect a
     // checksum suffix until two follow each other. Only a caching hint.

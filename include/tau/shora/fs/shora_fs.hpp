@@ -746,7 +746,8 @@ private:
         const inode& item,
         std::uint64_t first,
         std::uint64_t end,
-        const std::function<void(const extent&)>& visit
+        const std::function<void(const extent&)>& visit,
+        stripe_array::page_probe* probe = nullptr
     ) const;
 
     // A transaction borrows free slots until publication. Retired slots are

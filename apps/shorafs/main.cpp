@@ -347,7 +347,8 @@ void callbacks<
         state.fs.require_live();
         if constexpr (op == cli::request_op::read)
         {
-            if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB
+            const bool point = range.length == 4_KiB;
+            if (state.parallel_reads && range.offset >= 0 && (point || (State::logged && range.length >= 128_KiB))
                 && (!state.queued_only || state.readers.load(std::memory_order_relaxed) > 1))
             {
                 if (interrupted())
@@ -358,7 +359,10 @@ void callbacks<
                 std::optional<logged_session::image_read> image;
                 if constexpr (State::logged)
                 {
-                    image = state.fs.prepare_image(range.ino, range.offset);
+                    if (point)
+                    {
+                        image = state.fs.prepare_image(range.ino, range.offset);
+                    }
                 }
                 auto hint = image ? nullptr : state.fs.prepare_read_hint(range.ino, range.offset, range.length);
                 if (image || hint)
@@ -1875,7 +1879,9 @@ void report_reads(const stripe_read_stats& reads)
 {
     std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)" << reads.cache_hits
               << R"(,"stripe_member_read_bytes":)" << reads.member_read_bytes << R"(,"scan_refills":)"
-              << reads.scan_refills << R"(,"overlapping_refills":)" << reads.overlapping_refills;
+              << reads.scan_refills << R"(,"overlapping_refills":)" << reads.overlapping_refills
+              << R"(,"fragment_windows":)" << reads.fragment_windows << R"(,"fragment_peak_bytes":)"
+              << reads.fragment_peak_bytes;
 }
 
 void begin_report(const frontend_options& frontend, const array_options& options)

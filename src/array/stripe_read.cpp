@@ -85,7 +85,15 @@ void stripe_array::read_state::issue(issuer& slot)
     std::unique_lock lock(mutex);
     for (;;)
     {
-        changed.wait(lock, [&] { return stopping || slot.job; });
+        changed.wait(
+            lock,
+            [&] { return stopping || slot.job || (&slot == &issuers.front() && fragment_held > extra); }
+        );
+        if (!slot.job && !stopping)
+        {
+            retire_fragments(lock);
+            continue;
+        }
         if (!slot.job)
         {
             return;
@@ -169,7 +177,11 @@ bool stripe_array::read_state::lookup(
     auto& e = *it->second;
     std::copy_n(e.bytes.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
     const bool consumed = !retain && offset + out.size() == e.bytes.size();
-    if (e.policy == admission::demand || (e.policy == admission::scan && !consumed))
+    if (e.policy == admission::fragment)
+    {
+        fragments.splice(fragments.begin(), fragments, it->second);
+    }
+    else if (e.policy == admission::demand || (e.policy == admission::scan && !consumed))
     {
         lru.splice(lru.begin(), lru, it->second);
     }
@@ -213,22 +225,52 @@ void stripe_array::read_state::insert(
     {
         return;
     }
-    // The only allocation under the lock is the hash node; when it fails nothing has changed.
+    const bool scan = policy == admission::fragment;
+    if (scan && (extra < bytes.size() || fragment_held > extra))
+    {
+        return;
+    }
+    // Allocate the index node before unlinking anything. Retired buffers
+    // leave through the local list, after releasing the cache mutex.
     const auto [it, inserted] = index.try_emplace(k, node.begin());
     if (!inserted)
     {
-        held -= it->second->bytes.size();
-        lru.erase(it->second);
+        if (scan && it->second->crc == crc)
+        {
+            return;
+        }
+        const bool old = it->second->policy == admission::fragment;
+        (old ? fragment_held : held) -= it->second->bytes.size();
+        node.splice(node.end(), old ? fragments : lru, it->second);
         it->second = node.begin();
     }
-    lru.splice(lru.begin(), node);
-    held += bytes.size();
-    while (held > limit)
+    auto& list = scan ? fragments : lru;
+    auto& used = scan ? fragment_held : held;
+    list.splice(list.begin(), node, node.begin());
+    used += bytes.size();
+    if (used > (scan ? extra : limit))
     {
-        held -= lru.back().bytes.size();
-        index.erase(lru.back().k);
-        lru.pop_back();
+        // All entries are exactly one stripe unit.
+        used -= list.back().bytes.size();
+        index.erase(list.back().k);
+        node.splice(node.end(), list, std::prev(list.end()));
     }
+}
+
+// The first refill issuer handles a reduced window budget between
+// refills. Drop at most eight index entries at once and free out of lock.
+void stripe_array::read_state::retire_fragments(std::unique_lock<std::mutex>& lock)
+{
+    std::list<entry> retired;
+    for (unsigned i = 0; i < 8 && fragment_held > extra; ++i)
+    {
+        fragment_held -= fragments.back().bytes.size();
+        index.erase(fragments.back().k);
+        retired.splice(retired.end(), fragments, std::prev(fragments.end()));
+    }
+    lock.unlock();
+    retired.clear();
+    lock.lock();
 }
 
 void stripe_array::read_state::forget(std::uint32_t zone)
@@ -241,6 +283,8 @@ void stripe_array::read_state::forget(std::uint32_t zone)
             slot.job->cancelled = true;
         }
     }
+    // Fragment keys include the generation and band. Old entries
+    // miss after a reset or remap and age out within their own budget.
     for (auto it = lru.begin(); it != lru.end();)
     {
         if (it->k.zone == zone)
@@ -258,6 +302,8 @@ void stripe_array::read_state::forget(std::uint32_t zone)
 
 void stripe_array::read_state::clear()
 {
+    std::list<entry> retired;
+    decltype(index) old;
     const std::scoped_lock lock(mutex);
     for (auto& slot : issuers)
     {
@@ -266,8 +312,10 @@ void stripe_array::read_state::clear()
             slot.job->cancelled = true;
         }
     }
-    lru.clear();
-    index.clear();
+    retired.splice(retired.end(), lru);
+    retired.splice(retired.end(), fragments);
+    old.swap(index);
+    fragment_held = 0;
     held = 0;
     scan_end = UINT64_MAX;
     std::ranges::fill(streams, stream{});
@@ -631,7 +679,9 @@ stripe_read_stats stripe_array::read_state::stats() const
         .overlapping_refills = overlapping,
     };
     const std::scoped_lock lock(mutex);
-    out.cached_bytes = held;
+    out.cached_bytes = held + fragment_held;
+    out.fragment_windows = fragment_windows;
+    out.fragment_peak_bytes = fragment_peak_bytes;
     return out;
 }
 

@@ -216,6 +216,8 @@ public:
     bool remap_pending() const;
     bool read_repair_pending() const;
     stripe_read_stats read_stats() const;
+    // Called under the request guard when a writer needs a retirement.
+    void pause_scans(bool pause);
 
     // Check all native replicas and stripes, the base filesystem and
     // the committed log under the writer leases. Does not drain or sync.
@@ -268,6 +270,6 @@ private:
     friend class write_log_fence;
     shora_fs::tree_statistics open_tree_{};
     struct state;
-    std::unique_ptr<state> state_;
+    std::shared_ptr<state> state_;
 };
 } // namespace tau::shora

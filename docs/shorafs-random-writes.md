@@ -78,10 +78,14 @@ or an interval without a new command. A depth-one seek stream can
 be busy at under 1 MiB/s.
 
 Let P be the largest room seen at a deferral decision. At R ≤ P/2
-start placing cold groups even during seeks. Allow a gap of 2R/P
-times the preceding turn, measured from the first ready probe. This
-gives reads one turn at half full and less as room falls. Resume
-unrestricted seek deferral at 60% free. Deadlines take precedence.
+or at least half the ring occupied, place cold groups even during
+continuous seeks or high bandwidth reads. The ring test also works
+on the first sample after replay. Allow a gap of min(1, 2R/P) times
+the preceding turn from the first ready probe. Resume unrestricted
+deferral below half occupancy with at least 60% of peak room.
+Deadlines and waiting callers take precedence. A caller waiting for
+retirement also stops [fragmented scans](shorafs-parallel-reads.md#fragmented-scans)
+between member batches.
 
 Average bandwidth over at least 40 ms so a single 1 MiB sample does
 not hide a light stream. Enter busy at 128 MiB/s, sustain at 80 MiB/s

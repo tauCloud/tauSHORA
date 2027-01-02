@@ -747,7 +747,8 @@ void log_maintenance::run(std::stop_token stop)
                     space.visible,
                     (space.dirty_bytes - space.retained_bytes) / 4_KiB,
                     fs_.session_.write_room(),
-                    previous_ms
+                    previous_ms,
+                    space.occupied_bytes >= space.ring_bytes / 2
                 ))
             {
                 // Recheck both the deadlines and the load, including

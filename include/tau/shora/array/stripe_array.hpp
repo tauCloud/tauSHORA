@@ -147,7 +147,8 @@ struct array_options
     std::chrono::milliseconds staging_interval{50};
     // Pending journal state: beyond it, admission waits for a commit (inline mode runs it).
     std::uint64_t commit_hard_bytes = 4_MiB;
-    // The read path (8, S1-15). Verified sealed shards are kept in an LRU cache of at most stripe_cache_bytes
+    // The read path (8, S1-15). Verified sealed shards use an LRU cache. Logged RAID10 file scans can
+    // temporarily add up to 512 MiB to the ordinary stripe_cache_bytes budget
     // (less than one stripe unit disables it, and read-ahead with it). A stream read contiguously three times
     // in a row prefetches into it, in a window that starts at 2 stripes and doubles up to readahead_window
     // (at most half the cache); readahead_streams streams are tracked. A prefetch that would take the read
@@ -328,10 +329,11 @@ struct stripe_read_stats
     std::uint64_t degraded =
         0;                     // stripes decoded with parity or the other copy after a CRC mismatch or a missing member
     std::uint64_t retries = 0; // zone reads redone after a racing reset or band change (6.2)
-    std::uint64_t cached_bytes = 0;                          // what the stripe cache holds now
-    std::uint64_t member_read_bytes = 0;                     // same requests as member_reads
-    std::uint64_t inflight_bytes = 0;                        // outstanding demand and speculative read buffers
-    std::uint64_t scan_refills = 0, overlapping_refills = 0; // queued pairs, those issued during another pair
+    std::uint64_t cached_bytes = 0;                              // what the stripe cache holds now
+    std::uint64_t member_read_bytes = 0;                         // same requests as member_reads
+    std::uint64_t inflight_bytes = 0;                            // outstanding demand and speculative read buffers
+    std::uint64_t scan_refills = 0, overlapping_refills = 0;     // queued pairs, those issued during another pair
+    std::uint64_t fragment_windows = 0, fragment_peak_bytes = 0; // logged file windows and peak shard payload
     std::array<member_repair_stats, 10> repairs{};
     std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
 };
@@ -1394,6 +1396,17 @@ private:
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks, bool held = false) const;
     void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const;
     void enable_logged_reads(std::size_t point_bytes);
+    using scan_address = std::pair<std::uint64_t, std::uint64_t>; // shard LBA and generation
+    void scan_budget(std::size_t extra) const;
+    // The sequencer supplies the current physical reader for one short visit.
+    using scan_visit = std::function<bool(const stripe_array&)>;
+    bool read_scan(
+        const std::string& id,
+        std::span<const scan_address> addresses,
+        page_probe& probe,
+        const std::atomic<bool>& cancelled,
+        const std::function<bool(const scan_visit&)>& visit
+    ) const;
     std::function<void()> prepare_shard_hint(
         const std::string& id,
         std::uint64_t generation,

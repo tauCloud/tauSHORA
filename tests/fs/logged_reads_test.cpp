@@ -35,13 +35,13 @@ struct fixture
     std::array<std::shared_ptr<native_io_counts>, 4> lanes{};
     std::uint64_t ino;
 
-    explicit fixture(std::size_t size, physical_geometry geometry = hc620_geometry)
-        : rig({raid_layout::raid10, 4}, 12, 32_MiB, geometry)
+    explicit fixture(std::size_t size, physical_geometry geometry = hc620_geometry, bool grouped = false)
+        : rig({raid_layout::raid10, 4}, 12, grouped ? 512_MiB : 32_MiB, geometry)
     {
         {
             auto array = rig.create(8, unit);
             array->create_volume("files", 8);
-            shora_fs fs(*array, "files", shora_fs::mode::format, 512, 3);
+            shora_fs fs(*array, "files", shora_fs::mode::format, grouped ? 49152 : 512, 3);
             ino = fs.create("large").ino;
             for (std::size_t at = 0; at < size; at += 1_MiB)
             {
@@ -53,7 +53,7 @@ struct fixture
         rig.restart();
         for (unsigned i = 0; i < logs.size(); ++i)
         {
-            media[i] = std::make_shared<v9_media>("log-" + std::to_string(i), 4_MiB);
+            media[i] = std::make_shared<v9_media>("log-" + std::to_string(i), grouped ? 4_GiB : 4_MiB);
             logs[i] = std::make_shared<v9_device>(media[i], rig.metadata.scheduler);
         }
         write_log_fence::bind(members(), "files", logs, write_log_fence::mode::mirror);
@@ -691,6 +691,309 @@ void during_fill(fixture& disk, std::function<void()> hint, const std::function<
     check(!stalled, "request waited for a member read");
 }
 
+void fragmented_scan()
+{
+    constexpr auto size = 128_MiB;
+    fixture disk(size, hc620_geometry, true);
+    const auto ino = disk.ino;
+    std::mutex mutex;
+    auto expected = payload(0, size);
+    std::uint64_t other = 0;
+    {
+        auto fs = disk.open();
+        other = fs.create("other").ino;
+        fs.write(other, 0, byte_buffer(1_MiB));
+        fs.drain();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard, 1, true);
+        }
+        // Interleave two owners and permute the offsets within each.
+        constexpr auto count = size / (4 * page);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto at = (i * 7919 % count) * 4 * page;
+            expected[at + 2] = 79;
+            fs.write(ino, at, std::span(expected).subspan(at, page));
+            if (i < 256)
+            {
+                fs.write(other, (255 - i) * page, byte_buffer(page, static_cast<std::uint8_t>(i)));
+            }
+        }
+        fs.sync();
+        const auto before = disk.rig.devices.front()->report_zones();
+        const auto result = fs.background_step(guard, fs.background_budget(), true);
+        check(result.pages == count + 256 && result.edits == 1, "expected one large group");
+        const auto after = disk.rig.devices.front()->report_zones();
+        std::size_t packed = 0;
+        for (std::size_t band = 0; band < after.size(); ++band)
+        {
+            for (auto at = before[band].wp; at < after[band].wp; at += unit)
+            {
+                for (unsigned d = 0; d < 2; ++d)
+                {
+                    const auto bytes = disk.rig.devices[d]->read(band * 256_MiB + at, unit);
+                    for (auto j = 0_KiB; j < unit; j += page, ++packed)
+                    {
+                        const auto part = std::span(bytes).subspan(j, page);
+                        if (packed < count)
+                        {
+                            check(
+                                std::ranges::equal(part, std::span(expected).subspan(packed * 4 * page, page)),
+                                "pack out of file order"
+                            );
+                        }
+                        else
+                        {
+                            check(part.front() == 255 - (packed - count), "pack out of inode order");
+                        }
+                    }
+                }
+            }
+        }
+        check(packed == result.pages, "missing pack");
+        // Finish any relocation of the appended band. A remap would
+        // supersede a repair of the old location below.
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard, 1, true);
+        }
+        fs.close();
+    }
+    const auto train = [&](session& fs)
+    {
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            check(!fs.prepare_read_hint(ino, i * 1_MiB, 1_MiB), "premature scan");
+        }
+        return fs.prepare_read_hint(ino, 3_MiB, 1_MiB);
+    };
+    {
+        // The window spans more than ten checksum leaves. Restarting
+        // at the first address on every miss cannot fit in four pages.
+        auto fs = disk.open({4});
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            check(!fs.prepare_read_hint(ino, (i * 37 % 128) * 1_MiB, 1_MiB), "random scan");
+        }
+        auto first = train(fs);
+        auto second = fs.prepare_read_hint(ino, 5_MiB, 1_MiB);
+        check(first && second, "missing shared file window");
+        std::atomic<unsigned> misses{};
+        for (const auto& member : disk.rig.metadata.simulated)
+        {
+            member->before_read = [&](auto, auto) { ++misses; };
+        }
+        std::array<std::uint64_t, 4> ends{};
+        std::array<bool, 4> order{true, true, true, true};
+        for (unsigned m = 0; m < 4; ++m)
+        {
+            disk.lanes[m]->trace_read = [&, m](auto at, auto n)
+            {
+                order[m] = order[m] && at >= ends[m] && n <= member_transfer;
+                ends[m] = at + n;
+            };
+        }
+        guard.unlock();
+        second();
+        first();
+        guard.lock();
+        for (const auto& member : disk.rig.metadata.simulated)
+        {
+            member->before_read = {};
+        }
+        check(misses > 4 && misses < 32, "repeated a cold checksum walk");
+        const auto stats = fs.read_stats();
+        check(std::ranges::all_of(order, std::identity{}), "unordered member scan");
+        check(
+            stats.fragment_windows == 1 && stats.member_reads < 64 && !stats.inflight_bytes,
+            "duplicate or unmerged reads"
+        );
+        check(
+            stats.fragment_peak_bytes >= 80_MiB && stats.cached_bytes <= 64_MiB + stats.fragment_peak_bytes,
+            "wrong scan budget"
+        );
+        for (const auto& lane : disk.lanes)
+        {
+            lane->trace_read = {};
+            check(lane->read >= 16_MiB, "unused mirror");
+        }
+        for (auto at = 3_MiB; at < 67_MiB; at += 1_MiB)
+        {
+            check(
+                std::ranges::equal(fs.read(ino, at, 1_MiB), std::span(expected).subspan(at, 1_MiB)),
+                "wrong scattered data"
+            );
+        }
+        check(fs.read_stats().member_reads == stats.member_reads, "file order demand repeated a shard");
+        fs.pause_scans(true);
+        for (unsigned i = 0; i < 1000 && fs.read_stats().cached_bytes; ++i)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+        check(
+            !fs.read_stats().cached_bytes && !fs.prepare_read_hint(ino, 67_MiB, 1_MiB),
+            "log waiter retained a file window"
+        );
+    }
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        auto hint = train(fs);
+        for (auto& lane : disk.lanes)
+        {
+            lane->bad_shard = true;
+        }
+        guard.unlock();
+        during_fill(
+            disk,
+            std::move(hint),
+            [&]
+            {
+                const std::scoped_lock lock(mutex);
+                fs.pause_scans(true);
+            }
+        );
+        guard.lock();
+        for (auto& lane : disk.lanes)
+        {
+            lane->bad_shard = false;
+        }
+        const auto stats = fs.read_stats();
+        check(stats.member_reads == 4 && !stats.inflight_bytes, "scan ran on after a log refusal");
+        // The last shard of each transfer had a bad CRC.
+        check((stats.prefetched + 4) * unit == stats.member_read_bytes, "corrupt scan admission");
+        check(
+            std::ranges::equal(fs.read(ino, 3_MiB, 8_MiB), std::span(expected).subspan(3_MiB, 8_MiB)),
+            "bad demand after cancelled scan"
+        );
+    }
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        const auto hot = [&]
+        {
+            const auto hits = fs.read_stats().cache_hits;
+            for (unsigned i = 0; i < 256; ++i)
+            {
+                const auto pos = i * 113 % 256;
+                check(fs.read(other, pos * page, page) == byte_buffer(page, 255 - pos), "bad hot page");
+            }
+            return fs.read_stats().cache_hits - hits;
+        };
+        hot();
+        const auto warm = hot();
+        check(warm >= 256, "hot file failed to warm");
+        auto window = train(fs);
+        guard.unlock();
+        during_fill(
+            disk,
+            std::move(window),
+            [&]
+            {
+                const std::scoped_lock lock(mutex);
+                check(hot() == warm, "random misses during scan");
+            }
+        );
+        guard.lock();
+        // Load another window without touching the other inode. The
+        // first and second fills together exceed a shared demand LRU.
+        for (auto at = 4_MiB; at < 67_MiB; at += 1_MiB)
+        {
+            check(!fs.prepare_read_hint(ino, at, 1_MiB), "unexpected refill");
+        }
+        window = fs.prepare_read_hint(ino, 67_MiB, 1_MiB);
+        check(static_cast<bool>(window), "missing second window");
+        guard.unlock();
+        window();
+        guard.lock();
+        const auto calls = fs.read_stats().member_reads;
+        check(hot() == warm && fs.read_stats().member_reads == calls, "scan evicted random readers");
+    }
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        auto window = train(fs);
+        // Interrupt the multi-shard command. Leave a bad sector on
+        // that primary for demand and the subsequent repair scrub.
+        const auto& primary = disk.lanes[0];
+        std::uint64_t failed = UINT64_MAX;
+        primary->trace_read = [&](auto at, auto)
+        {
+            if (at % 256_MiB == 3_MiB / 2)
+            {
+                failed = at;
+                throw error(errc::io, "member read interrupted");
+            }
+        };
+        guard.unlock();
+        window();
+        guard.lock();
+        primary->trace_read = {};
+        check(
+            failed != UINT64_MAX && !fs.read_stats().repairs[0].findings && !fs.read_repair_pending(),
+            "scan reported damage"
+        );
+        disk.rig.media[0]->corrupt(failed + page + 17);
+        const auto mirror = disk.lanes[2]->reads;
+        const auto at = 3_MiB + page;
+        check(
+            std::ranges::equal(fs.read(ino, at, page), std::span(expected).subspan(at, page)),
+            "mirror recovery failed"
+        );
+        const auto stats = fs.read_stats();
+        check(
+            disk.lanes[2]->reads > mirror && stats.degraded == 1 && stats.repairs[0].findings == 1
+                && stats.repairs[0].queued == 1 && stats.repair_depth == 1,
+            "missing or duplicate demand repair"
+        );
+        for (unsigned i = 0; i < 8192 && fs.read_repair_pending(); ++i)
+        {
+            fs.background_step(guard);
+            std::this_thread::sleep_for(10ms);
+        }
+        const auto result = fs.read_stats().repairs[0];
+        check(!fs.read_repair_pending() && !result.dropped && !result.unrepairable, "lost repair");
+        // Demand, the repair scrub and the verified copy each see
+        // the same damaged sector. Only demand enqueues the band.
+        check(result.repaired == 1 && result.queued == 1 && result.findings == 3, "wrong repair count");
+    }
+    {
+        auto fs = disk.open();
+        fs.enable_pipeline(mutex);
+        std::unique_lock guard(mutex);
+        auto hint = train(fs);
+        guard.unlock();
+        during_fill(
+            disk,
+            std::move(hint),
+            [&]
+            {
+                const std::scoped_lock lock(mutex);
+                rejects([&] { fs.close(); });
+                fs.write(ino, 3_MiB, byte_buffer(page, 63));
+                fs.punch_hole(ino, 4_MiB, page);
+                fs.truncate(ino, 6_MiB);
+                fs.sync();
+            }
+        );
+        guard.lock();
+        check(fs.read_stats().member_reads == 4, "kept scanning past truncate");
+        check(
+            fs.read(ino, 3_MiB, page) == byte_buffer(page, 63) && fs.read(ino, 4_MiB, page) == byte_buffer(page)
+                && fs.read(ino, 6_MiB, page).empty(),
+            "stale file window"
+        );
+    }
+}
+
 void intervals()
 {
     fixture disk(1_MiB);
@@ -998,6 +1301,7 @@ void logged_read_tests()
 {
     if (!per_request_durability)
     {
+        fragmented_scan();
         intervals();
         overlays();
         checkpoint();

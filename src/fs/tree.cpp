@@ -1915,10 +1915,18 @@ void shora_fs::visit_range(
     const inode& item,
     std::uint64_t first,
     std::uint64_t end,
-    const std::function<void(const extent&)>& visit
+    const std::function<void(const extent&)>& visit,
+    stripe_array::page_probe* probe
 ) const
 {
-    extent_tree{*this, item.info.ino}.visit(item.tree_root, first, end, visit);
+    extent_tree tree{*this, item.info.ino};
+    stripe_array::pair_scan path{transaction_, 0};
+    if (probe)
+    {
+        path.probe = probe;
+        tree.scan = &path;
+    }
+    tree.visit(item.tree_root, first, end, visit);
 }
 
 shora_fs::extent shora_fs::history_slice(

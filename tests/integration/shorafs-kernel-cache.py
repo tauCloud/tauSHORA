@@ -46,14 +46,16 @@ def opcodes(log):
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
 def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_barrier=None,
-             metadata_barrier=None, pass_fds=()):
+             metadata_barrier=None, pass_fds=(), timeout=60, scan_barrier=None):
     with tempfile.TemporaryFile() as log:
         extra = dict(pass_fds=pass_fds)
-        if barrier or read_barrier or metadata_barrier:
-            link, channel = barrier or read_barrier or metadata_barrier
+        if barrier or read_barrier or metadata_barrier or scan_barrier:
+            link, channel = barrier or read_barrier or metadata_barrier or scan_barrier
             key = "SHORAFS_TEST_READ" if read_barrier else "SHORAFS_TEST_BARRIER"
             if metadata_barrier:
                 key = "SHORAFS_TEST_METADATA"
+            if scan_barrier:
+                key = "SHORAFS_TEST_SCAN"
             env = dict(os.environ, SHORAFS_TEST_SOCKET=str(channel.fileno()))
             env[key] = str(link)
             extra = dict(pass_fds=(channel.fileno(),), env=env)
@@ -65,7 +67,7 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
             buf = bytearray()
             length = 16
             while len(buf) < length:
-                require(select.select([proc.stdout], [], [], 60)[0], "dispatch timeout")
+                require(select.select([proc.stdout], [], [], timeout)[0], "dispatch timeout")
                 chunk = os.read(proc.stdout.fileno(), length - len(buf))
                 require(chunk, "short FUSE reply")
                 buf.extend(chunk)
@@ -107,7 +109,7 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_
                 proc.kill()
             else:
                 proc.stdin.close()
-            require(proc.wait(timeout=60) == (-9 if crash else 0), "dispatch exit")
+            require(proc.wait(timeout=timeout) == (-9 if crash else 0), "dispatch exit")
             if trace is not None:
                 log.seek(0)
                 trace.extend(log.read())

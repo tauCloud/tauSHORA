@@ -191,6 +191,10 @@ public:
 
     std::function<void()> prepare_read_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
     {
+        if (length >= 128_KiB)
+        {
+            return session_.prepare_read_hint(ino, offset, length);
+        }
         // Match file_cache's whole-page loads on either side of an
         // unaligned request. One side may already be pinned or dirty.
         constexpr auto page = file_cache::page_size;
@@ -280,7 +284,7 @@ class log_maintenance
     clock::time_point next_turn() const;
     void reschedule();
     std::uint64_t turns_ = 0, started_ = 0;
-    unsigned waiting_ = 0, resuming_ = 0;
+    unsigned waiting_ = 0, resuming_ = 0, refusals_ = 0;
     retirement_clock pacing_;
     bool recovering_ = false;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
@@ -289,14 +293,20 @@ class log_maintenance
 
     struct refusal_timer
     {
-        log_interval& total;
+        log_maintenance& owner;
         const char* reason;
         clock::time_point start = clock::now();
 
-        refusal_timer(log_interval& interval, const char* why)
-            : total(interval)
+        // Include waits for a native flush and followers of an
+        // ordered append, even when nobody needs a new turn.
+        refusal_timer(log_maintenance& worker, const char* why)
+            : owner(worker)
             , reason(why)
         {
+            if (++owner.refusals_ == 1)
+            {
+                owner.fs_.session_.pause_scans(true);
+            }
         }
 
         refusal_timer(const refusal_timer&) = delete;
@@ -304,8 +314,12 @@ class log_maintenance
 
         ~refusal_timer()
         {
+            if (!--owner.refusals_)
+            {
+                owner.fs_.session_.pause_scans(false);
+            }
             record_wait(
-                total,
+                owner.fs_.profile_.refused,
                 reason,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count()
             );
@@ -350,7 +364,7 @@ public:
             }
             catch (const logged_session::append_retry& refusal)
             {
-                const refusal_timer timer{fs_.profile_.refused, refusal.what()};
+                const refusal_timer timer{*this, refusal.what()};
                 trace_wait(refusal.what());
                 if (!retry_append(guard, arrival, collected))
                 {
@@ -360,7 +374,7 @@ public:
             }
             catch (const logged_session::retry& refusal)
             {
-                const refusal_timer timer{fs_.profile_.refused, refusal.what()};
+                const refusal_timer timer{*this, refusal.what()};
                 trace_wait(refusal.what());
                 if (!advance(guard, collected))
                 {
